@@ -27,7 +27,7 @@
     "tui-sdk"
   ],
   "bin": {
-    "bypane": "./dist/cli.js"
+    "bypane": "dist/cli.js"
   },
   "files": [
     "dist",
