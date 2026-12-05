@@ -1,0 +1,59 @@
+{
+  "name": "bypane",
+  "version": "0.1.0",
+  "description": "A companion terminal pane beside your coding agent for interactive plans, checklists, QuickLook files/images, tables, charts, decisions, and one-key feedback push-back.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Vlad Arbatov",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vladzima/bypane.git"
+  },
+  "homepage": "https://github.com/vladzima/bypane#readme",
+  "bugs": {
+    "url": "https://github.com/vladzima/bypane/issues"
+  },
+  "keywords": [
+    "tui",
+    "terminal",
+    "cli",
+    "mcp",
+    "ai-agents",
+    "claude-code",
+    "codex",
+    "opencode",
+    "rex",
+    "tmux",
+    "tui-sdk"
+  ],
+  "bin": {
+    "bypane": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test",
+    "start": "node src/cli.ts",
+    "setup": "node src/cli.ts setup",
+    "demo": "node src/cli.ts --demo",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build:native": "npx scriptc build src/cli.ts -o bypane",
+    "coverage:native": "npx scriptc coverage src/cli.ts"
+  },
+  "dependencies": {
+    "tui": "^0.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
+  }
+}

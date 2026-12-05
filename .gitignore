@@ -1,0 +1,7 @@
+node_modules/
+dist/
+/bypane
+*.tgz
+*.log
+.DS_Store
+VISION.md

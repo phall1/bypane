@@ -1,0 +1,1207 @@
+import {
+  center,
+  CheckboxGroup,
+  createChart,
+  createFilter,
+  createImage,
+  createMarkdown,
+  createSpring,
+  defaultTheme,
+  Dialog,
+  drawBox,
+  drawImage,
+  drawLines,
+  drawMatches,
+  drawSparkline,
+  type Filter,
+  type Frame,
+  type Image,
+  Input,
+  inset,
+  type Key,
+  Listbox,
+  matchesShortcut,
+  paint,
+  type Rect,
+  ScrollArea,
+  split,
+  type StyleInput,
+  Table,
+  Tabs,
+  text,
+  Textarea,
+  type Theme,
+  truncate,
+  widthOf,
+} from "tui"
+import type { AgentAction } from "tui/agent"
+import { loadDemoSurfaces } from "./demo.ts"
+import { focusOriginPane, openExternally, sendToOriginPane } from "./multiplexer.ts"
+import { formatBytes, formatFeedbackSummary, sortTableRows, type WorkspaceStore } from "./state.ts"
+import type {
+  AskSurface,
+  ChartSurface,
+  FileSurface,
+  ImageSurface,
+  LogSurface,
+  MarkdownSurface,
+  Surface,
+  TableSurface,
+} from "./types.ts"
+
+const SERIES_COLORS = ["#7aa2ff", "#5fd787", "#f5a623", "#ff7a90", "#bb9af7", "#7dcfff"] as const
+
+export const bypaneTheme: Theme = {
+  ...defaultTheme,
+  primary: { fg: "#7aa2ff", bold: true },
+  success: { fg: "#5fd787", bold: true },
+  destructive: { fg: "#ff7a90", bold: true },
+  muted: { fg: "#8b93a6" },
+  heading: { fg: "#e6edf7", bold: true },
+  border: { fg: "#465066" },
+  code: { fg: "#7dcfff" },
+  link: { fg: "#7aa2ff", underline: true },
+  match: { fg: "#10141c", bg: "#f5a623", bold: true },
+  selected: { fg: "#5fd787", bold: true },
+  highlight: { fg: "#0e131d", bg: "#7aa2ff", bold: true },
+}
+
+export interface BypaneUiHooks {
+  onOpenExternal?: (target: string) => { ok: boolean; via: string; error?: string }
+  onSendFeedback?: (surface: Surface, summary: string) => { ok: boolean; via: string; error?: string }
+  onFocusOrigin?: (surface: Surface) => { ok: boolean; via: string; error?: string }
+  onQuit?: () => void
+}
+
+export interface BypaneUiController {
+  view: (frame: Frame) => void
+  keys: (key: Key, frame: Frame) => boolean
+  /** True when the agent is allowed to execute an `act` step on the given component action. */
+  allowAgentStep: (step: AgentAction) => boolean
+}
+
+export function createBypaneUi(
+  store: WorkspaceStore,
+  socketPath: string,
+  hooks: BypaneUiHooks = {},
+): BypaneUiController {
+  let noteDialogOpen = false
+  let noteDraft = ""
+  let helpOpen = false
+  let filterFocused = false
+
+  // Per-surface render caches
+  const imageCache = new Map<string, { key: string; image: Image }>()
+  const chartCache = new Map<string, ReturnType<typeof createChart>>()
+  const filterCache = new Map<string, Filter>()
+  const tabSpring = createSpring(0, { stiffness: 260, damping: 26 })
+  let mdEngine: ReturnType<typeof createMarkdown> | null = null
+  let lastActiveId = ""
+
+  function getMarkdown(frame: Frame) {
+    if (!mdEngine) {
+      mdEngine = createMarkdown(frame.styles, frame.theme)
+    }
+    return mdEngine
+  }
+
+  function getFilter(id: string): Filter {
+    let f = filterCache.get(id)
+    if (!f) {
+      f = createFilter()
+      filterCache.set(id, f)
+    }
+    return f
+  }
+
+  function getChart(id: string) {
+    let c = chartCache.get(id)
+    if (!c) {
+      c = createChart()
+      chartCache.set(id, c)
+    }
+    return c
+  }
+
+  function getImage(surface: ImageSurface): Image | null {
+    if (!surface.rgba || !surface.width || !surface.height) return null
+    const cacheKey = `${surface.updatedAt}:${surface.width}x${surface.height}`
+    const cached = imageCache.get(surface.id)
+    if (cached && cached.key === cacheKey) return cached.image
+    const img = createImage(surface.rgba, surface.width, surface.height)
+    imageCache.set(surface.id, { key: cacheKey, image: img })
+    return img
+  }
+
+  function rule(frame: Frame, y: number, rect: Rect) {
+    if (y < rect.y || y >= rect.y + rect.rows) return
+    text(frame, rect.x, y, "─".repeat(Math.max(0, rect.columns)), frame.theme.border, rect)
+  }
+
+  function badgeText(surface: Surface): string {
+    if (surface.kind === "ask") {
+      return surface.answer.status === "pending"
+        ? "● "
+        : surface.answer.status === "submitted"
+          ? "✓ "
+          : "× "
+    }
+    return surface.unread ? "• " : ""
+  }
+
+  function computeTabLabels(columns: number): { value: string; label: string; x: number; width: number }[] {
+    const count = store.surfaces.length
+    if (count === 0) return []
+    const avail = Math.max(12, columns - 2)
+    // Reserve space for padding (" " + label + " ") and index/badge prefix so all tabs fit cleanly.
+    const perTabBudget = Math.max(7, Math.floor(avail / count))
+    const maxTitleChars = Math.max(4, Math.min(20, perTabBudget - 5))
+    let x = 1
+    return store.surfaces.map((s, i) => {
+      const prefix = `${i < 9 ? `${i + 1}:` : ""}${badgeText(s)}`
+      const label = `${prefix}${truncate(s.title, maxTitleChars)}`
+      const width = widthOf(` ${label} `)
+      const out = { value: s.id, label, x, width }
+      x += width
+      return out
+    })
+  }
+
+  function drawHeader(frame: Frame, rect: Rect, active: Surface | undefined) {
+    const brand = "◈ bypane"
+    const accentStyle = frame.theme.primary
+    const mutedStyle = frame.theme.muted
+    text(frame, rect.x + 1, rect.y, brand, accentStyle, rect)
+
+    const shortSession = store.session.startsWith("rex-")
+      ? "rex"
+      : store.session.startsWith("tmux-")
+        ? "tmux"
+        : store.session.length > 16
+          ? `${store.session.slice(0, 14)}…`
+          : store.session
+    const rightTag =
+      active?.origin?.label
+        ? `${active.origin.label} · ${shortSession}`
+        : `${store.surfaces.length} ${store.surfaces.length === 1 ? "surface" : "surfaces"} · ${shortSession}`
+    const rightWidth = widthOf(rightTag)
+    const brandWidth = widthOf(brand) + 2
+
+    if (rect.columns > brandWidth + rightWidth + 2) {
+      text(frame, rect.x + rect.columns - rightWidth - 1, rect.y, rightTag, mutedStyle, rect)
+    }
+
+    const ruleY = rect.y + rect.rows - 1
+    rule(frame, ruleY, rect)
+
+    if (store.surfaces.length > 0 && rect.columns > 8) {
+      const tabs = computeTabLabels(rect.columns)
+      const activeTab = tabs.find((t) => t.value === store.activeId) ?? tabs[0]!
+      if (store.activeId !== lastActiveId) {
+        const isFirst = lastActiveId === ""
+        lastActiveId = store.activeId
+        if (isFirst) {
+          tabSpring.set(activeTab.x)
+        } else {
+          tabSpring.to(activeTab.x)
+        }
+        // Reset focus so the newly active surface (e.g. an incoming `ask` gate) takes focus immediately.
+        frame.focused = ""
+      } else if (tabSpring.target !== activeTab.x) {
+        // Pane resized (e.g. Rex zoom) or badge/label width changed: snap immediately to the new tab position.
+        tabSpring.set(activeTab.x)
+      }
+      const springX = Math.round(tabSpring.update(frame))
+      const segW = Math.max(3, Math.min(activeTab.width, rect.columns - 1))
+      const xStart = Math.max(rect.x, Math.min(rect.x + rect.columns - segW, rect.x + springX))
+      text(frame, xStart, ruleY, "━".repeat(segW), accentStyle, rect)
+    }
+  }
+
+  function drawTabsBar(frame: Frame, rect: Rect) {
+    if (store.surfaces.length === 0 || rect.rows < 3) return
+    const tabs = computeTabLabels(rect.columns)
+    const tabRect: Rect = {
+      x: rect.x + 1,
+      y: rect.y + 1,
+      columns: Math.max(8, rect.columns - 2),
+      rows: 1,
+    }
+    Tabs.Root(
+      frame,
+      {
+        id: "workspace-tabs",
+        label: "Surfaces",
+        items: tabs.map((t) => ({ value: t.value, label: t.label })),
+        value: store.activeId,
+        onValueChange: (val) => {
+          store.focus(val)
+          filterFocused = false
+        },
+      },
+      (root) => Tabs.List(root, tabRect),
+    )
+  }
+
+  function drawEmptyState(frame: Frame, body: Rect) {
+    const pad = inset(body, [1, 2])
+    if (pad.rows < 4 || pad.columns < 16) return
+    let y = pad.y
+    text(frame, pad.x, y++, "Companion workspace ready.", frame.theme.heading, pad)
+    text(
+      frame,
+      pad.x,
+      y++,
+      "Push docs, images, tables, charts, logs, or decisions from any agent or shell:",
+      frame.theme.muted,
+      pad,
+    )
+    y++
+    const examples = [
+      ["bypane show README.md", "open Markdown or code with line highlights"],
+      ["bypane show screenshot.png", "QuickLook PNG inline (or 'o' to open on host)"],
+      ["cat rows.json | bypane table", "interactive filterable table"],
+      ["bypane ask --select ...", "human-gated decision prompt"],
+      ["bypane mcp", "connect any MCP-capable coding agent"],
+    ]
+    for (const [cmd, desc] of examples) {
+      if (y >= pad.y + pad.rows - 3) break
+      const col = text(frame, pad.x + 2, y, cmd!, frame.theme.code, pad)
+      if (pad.columns > 48) {
+        text(frame, Math.max(col + 2, pad.x + 32), y, desc!, frame.theme.muted, pad)
+      }
+      y++
+    }
+    y++
+    if (y < pad.y + pad.rows - 1) {
+      text(frame, pad.x, y++, `Session: ${store.session}`, frame.theme.muted, pad)
+      text(frame, pad.x, y++, `Socket:  ${truncate(socketPath, Math.max(10, pad.columns - 10))}`, frame.theme.muted, pad)
+    }
+    if (y + 1 < pad.y + pad.rows) {
+      text(frame, pad.x, y + 1, "Press [d] to load an interactive demo workspace.", frame.theme.primary, pad)
+    }
+  }
+
+  function drawNotesStrip(frame: Frame, rect: Rect, surface: Surface) {
+    if (rect.rows <= 0 || surface.notes.length === 0) return
+    rule(frame, rect.y, rect)
+    text(frame, rect.x + 1, rect.y, ` Notes (${surface.notes.length}) `, frame.theme.primary, rect)
+    for (let i = 0; i < Math.min(rect.rows - 1, surface.notes.length); i++) {
+      const note = surface.notes[surface.notes.length - 1 - i]!
+      text(
+        frame,
+        rect.x + 2,
+        rect.y + 1 + i,
+        `• ${truncate(note.text, Math.max(8, rect.columns - 4))}`,
+        frame.theme.muted,
+        rect,
+      )
+    }
+  }
+
+  function drawMarkdownSurface(frame: Frame, body: Rect, surface: MarkdownSurface) {
+    const hasChecklist = surface.checklist.length > 0
+    const checklistRows = hasChecklist ? Math.min(7, surface.checklist.length + 2) : 0
+    const notesRows = surface.notes.length > 0 ? Math.min(4, surface.notes.length + 1) : 0
+    const [docArea, checkArea, noteArea] = split(body, "rows", [-1, checklistRows, notesRows])
+
+    if (docArea && docArea.rows > 0) {
+      const inner = inset(docArea, [0, 1])
+      const md = getMarkdown(frame)
+      const lines = md.lines(surface.content, Math.max(10, inner.columns - 1))
+      ScrollArea.Root(
+        frame,
+        {
+          id: `md-scroll-${surface.id}`,
+          label: `${surface.title} document`,
+          total: lines.length,
+        },
+        (area) =>
+          ScrollArea.Viewport(area, inner, (vp) => {
+            drawLines(frame, vp.rect, lines, vp.api.offset())
+          }),
+      )
+    }
+
+    if (hasChecklist && checkArea && checkArea.rows >= 2) {
+      rule(frame, checkArea.y, checkArea)
+      const done = surface.checklist.filter((c) => c.checked).length
+      text(
+        frame,
+        checkArea.x + 1,
+        checkArea.y,
+        ` Checklist (${done}/${surface.checklist.length}) · Tab to toggle `,
+        frame.theme.primary,
+        checkArea,
+      )
+      const listRect: Rect = {
+        x: checkArea.x + 1,
+        y: checkArea.y + 1,
+        columns: Math.max(4, checkArea.columns - 2),
+        rows: Math.max(1, checkArea.rows - 1),
+      }
+      const checkedValues = surface.checklist
+        .filter((c) => c.checked)
+        .map((c) => String(c.index))
+      CheckboxGroup.Root(
+        frame,
+        {
+          id: `md-check-${surface.id}`,
+          label: `${surface.title} checklist`,
+          items: surface.checklist.map((c) => ({ value: String(c.index), label: c.text })),
+          value: checkedValues,
+          onValueChange: (vals) => {
+            store.updateChecklist(surface.id, vals)
+          },
+        },
+        (root) => CheckboxGroup.Content(root, listRect),
+      )
+    }
+
+    if (noteArea && notesRows > 0) {
+      drawNotesStrip(frame, noteArea, surface)
+    }
+  }
+
+  function drawFileSurface(frame: Frame, body: Rect, surface: FileSurface) {
+    const notesRows = surface.notes.length > 0 ? Math.min(4, surface.notes.length + 1) : 0
+    const [metaRow, sepRow, contentArea, noteArea] = split(body, "rows", [1, 1, -1, notesRows])
+
+    if (metaRow) {
+      const range =
+        surface.highlightStart !== undefined
+          ? `  L${surface.highlightStart}${surface.highlightEnd && surface.highlightEnd !== surface.highlightStart ? `–${surface.highlightEnd}` : ""}`
+          : ""
+      const meta = `${surface.mimeHint ?? "file"}${surface.sizeBytes !== undefined ? ` · ${formatBytes(surface.sizeBytes)}` : ""}${range}`
+      text(frame, metaRow.x + 1, metaRow.y, truncate(surface.path, Math.max(10, metaRow.columns - widthOf(meta) - 6)), frame.theme.heading, metaRow)
+      text(frame, metaRow.x + metaRow.columns - widthOf(meta) - 1, metaRow.y, meta, frame.theme.muted, metaRow)
+    }
+    if (sepRow) rule(frame, sepRow.y, sepRow)
+
+    if (contentArea && contentArea.rows > 0) {
+      if (surface.binary) {
+        const card = center(contentArea, Math.min(58, Math.max(24, contentArea.columns - 4)), Math.min(9, contentArea.rows))
+        const inside = drawBox(frame.cells, card, {
+          title: "QuickLook · External File",
+          style: frame.styles.style(frame.theme.border),
+        })
+        let y = inside.y
+        text(frame, inside.x + 1, y++, truncate(surface.title, inside.columns - 2), frame.theme.heading, inside)
+        text(
+          frame,
+          inside.x + 1,
+          y++,
+          `${surface.mimeHint ?? "binary"} · ${formatBytes(surface.sizeBytes)}`,
+          frame.theme.muted,
+          inside,
+        )
+        y++
+        if (y < inside.y + inside.rows) {
+          text(frame, inside.x + 1, y++, "Press [o] to open on your host machine", frame.theme.primary, inside)
+        }
+        if (y < inside.y + inside.rows) {
+          text(frame, inside.x + 1, y, truncate(surface.path, inside.columns - 2), frame.theme.muted, inside)
+        }
+      } else {
+        const rawLines = (surface.content ?? "").split(/\r?\n/)
+        const gutterW = Math.max(3, String(rawLines.length).length) + 2
+        const defaultOffset =
+          surface.highlightStart !== undefined ? Math.max(0, surface.highlightStart - 4) : 0
+        const hiStart = surface.highlightStart ?? -1
+        const hiEnd = surface.highlightEnd ?? hiStart
+
+        ScrollArea.Root(
+          frame,
+          {
+            id: `file-scroll-${surface.id}`,
+            label: `${surface.title} file`,
+            total: rawLines.length,
+            defaultOffset,
+          },
+          (area) =>
+            ScrollArea.Viewport(area, inset(contentArea, [0, 1]), (vp) => {
+              const offset = vp.api.offset()
+              for (let row = 0; row < vp.rect.rows && offset + row < rawLines.length; row++) {
+                const lineNum = offset + row + 1
+                const isHi = hiStart > 0 && lineNum >= hiStart && lineNum <= hiEnd
+                const y = vp.rect.y + row
+                if (isHi) {
+                  paint(frame, { x: vp.rect.x, y, columns: vp.rect.columns, rows: 1 }, { bg: "#1c2840" })
+                }
+                const numStr = `${String(lineNum).padStart(gutterW - 2, " ")} ${isHi ? "▎" : "│"}`
+                text(frame, vp.rect.x, y, numStr, isHi ? frame.theme.primary : frame.theme.muted, vp.rect)
+                const lineText = (rawLines[offset + row] ?? "").replace(/\t/g, "  ")
+                text(
+                  frame,
+                  vp.rect.x + gutterW + 1,
+                  y,
+                  lineText,
+                  isHi ? { fg: "#e6edf7", bg: "#1c2840" } : 0,
+                  vp.rect,
+                )
+              }
+            }),
+        )
+      }
+    }
+
+    if (noteArea && notesRows > 0) drawNotesStrip(frame, noteArea, surface)
+  }
+
+  function drawImageSurface(frame: Frame, body: Rect, surface: ImageSurface) {
+    const notesRows = surface.notes.length > 0 ? Math.min(4, surface.notes.length + 1) : 0
+    const captionRows = surface.caption ? 1 : 0
+    const [metaRow, sepRow, imgArea, captionRow, noteArea] = split(body, "rows", [1, 1, -1, captionRows, notesRows])
+
+    if (metaRow) {
+      const dims = surface.width && surface.height ? `${surface.width}×${surface.height}` : "image"
+      const meta = `${dims}${surface.sizeBytes !== undefined ? ` · ${formatBytes(surface.sizeBytes)}` : ""} · [o] open`
+      text(frame, metaRow.x + 1, metaRow.y, truncate(surface.title, Math.max(10, metaRow.columns - widthOf(meta) - 4)), frame.theme.heading, metaRow)
+      text(frame, metaRow.x + metaRow.columns - widthOf(meta) - 1, metaRow.y, meta, frame.theme.muted, metaRow)
+    }
+    if (sepRow) rule(frame, sepRow.y, sepRow)
+
+    if (imgArea && imgArea.rows > 0) {
+      const img = getImage(surface)
+      if (img) {
+        drawImage(frame, inset(imgArea, [0, 1]), img)
+      } else {
+        const card = center(imgArea, Math.min(62, Math.max(24, imgArea.columns - 4)), Math.min(8, imgArea.rows))
+        const inside = drawBox(frame.cells, card, {
+          title: "Image QuickLook",
+          style: frame.styles.style(frame.theme.border),
+        })
+        text(frame, inside.x + 1, inside.y, truncate(surface.error || "Unable to decode inline preview", inside.columns - 2), frame.theme.muted, inside)
+        if (inside.rows > 2) {
+          text(frame, inside.x + 1, inside.y + 2, "Press [o] to open on your host machine", frame.theme.primary, inside)
+        }
+      }
+    }
+
+    if (captionRow && surface.caption) {
+      text(frame, captionRow.x + 1, captionRow.y, truncate(surface.caption, captionRow.columns - 2), frame.theme.muted, captionRow)
+    }
+    if (noteArea && notesRows > 0) drawNotesStrip(frame, noteArea, surface)
+  }
+
+  function drawTableSurface(frame: Frame, body: Rect, surface: TableSurface) {
+    const notesRows = surface.notes.length > 0 ? Math.min(4, surface.notes.length + 1) : 0
+    const showFilterBar = filterFocused || surface.filter.length > 0
+    const [filterRow, sepRow, tableArea, noteArea] = split(body, "rows", [showFilterBar ? 1 : 0, showFilterBar ? 1 : 0, -1, notesRows])
+
+    const sorted = sortTableRows(surface)
+    const searchable = sorted.map((r) => r.cells.join(" \t "))
+    const filter = getFilter(`table-${surface.id}`)
+    filter.update(searchable, surface.filter)
+
+    const visibleRows: { value: string; cells: string[] }[] = []
+    if (surface.filter.trim().length === 0) {
+      for (const r of sorted) visibleRows.push({ value: r.id, cells: r.cells })
+    } else {
+      for (let i = 0; i < filter.count; i++) {
+        const row = sorted[filter.at(i)]
+        if (row) visibleRows.push({ value: row.id, cells: row.cells })
+      }
+    }
+
+    const renderFilter = () => {
+      if (!showFilterBar || !filterRow) return
+      text(frame, filterRow.x + 1, filterRow.y, "/", frame.theme.primary, filterRow)
+      const countText = `${visibleRows.length}/${surface.rows.length}`
+      const cw = widthOf(countText)
+      text(frame, filterRow.x + filterRow.columns - cw - 1, filterRow.y, countText, frame.theme.muted, filterRow)
+      Input.Root(
+        frame,
+        {
+          id: `table-filter-${surface.id}`,
+          label: "Filter rows",
+          value: surface.filter,
+          placeholder: "Filter table rows… (Esc to return)",
+          onValueChange: (val) => {
+            surface.filter = val
+          },
+          onSubmit: () => {
+            filterFocused = false
+            frame.focused = ""
+          },
+        },
+        (root) =>
+          Input.Field(root, {
+            x: filterRow.x + 3,
+            y: filterRow.y,
+            columns: Math.max(8, filterRow.columns - cw - 5),
+            rows: 1,
+          }),
+      )
+      if (sepRow) rule(frame, sepRow.y, sepRow)
+    }
+
+    const renderTable = () => {
+      if (!tableArea || tableArea.rows <= 0) return
+      const tableInnerW = Math.max(12, tableArea.columns - 2)
+      const explicitSum = surface.columns.reduce((acc, c) => acc + (c.width ?? 0), 0)
+      const scale = explicitSum > tableInnerW - 10 ? (tableInnerW - 10) / explicitSum : 1
+      const cols = surface.columns.map((c, idx) => ({
+        label:
+          surface.sortColumn === idx
+            ? `${c.label} ${surface.sortDir === "asc" ? "↑" : "↓"}`
+            : c.label,
+        width: c.width ? Math.max(5, Math.floor(c.width * scale)) : undefined,
+        align: c.align,
+      }))
+      if (
+        visibleRows.length > 0 &&
+        !visibleRows.some((r) => r.value === surface.highlightedRowId)
+      ) {
+        surface.highlightedRowId = visibleRows[0]!.value
+      }
+      Table.Root(
+        frame,
+        {
+          id: `table-${surface.id}`,
+          label: surface.title,
+          columns: cols,
+          rows: visibleRows,
+          value: surface.selectedRowId,
+          highlighted: surface.highlightedRowId,
+          onHighlight: (val) => {
+            surface.highlightedRowId = val
+          },
+          onValueChange: (val) => {
+            surface.selectedRowId = val
+            surface.highlightedRowId = val
+            store.setToast("Row selected — press 's' to send or 'y' to copy", "info", 2000)
+          },
+        },
+        (root) => Table.Content(root, inset(tableArea, [0, 1])),
+      )
+    }
+
+    // Focus filter first while filter mode is active; otherwise focus the table immediately.
+    if (filterFocused) {
+      renderFilter()
+      renderTable()
+    } else {
+      renderTable()
+      renderFilter()
+    }
+
+    if (noteArea && notesRows > 0) drawNotesStrip(frame, noteArea, surface)
+  }
+
+  function drawChartSurface(frame: Frame, body: Rect, surface: ChartSurface) {
+    const notesRows = surface.notes.length > 0 ? Math.min(4, surface.notes.length + 1) : 0
+    const legendRows = Math.min(4, Math.max(1, surface.series.length))
+    const captionRows = surface.caption ? 1 : 0
+    const [legendArea, sepRow, chartArea, sparkRow, captionRow, noteArea] = split(body, "rows", [
+      legendRows,
+      1,
+      -1,
+      body.rows >= 14 && surface.series.length === 1 ? 2 : 0,
+      captionRows,
+      notesRows,
+    ])
+
+    if (legendArea) {
+      for (let i = 0; i < Math.min(legendArea.rows, surface.series.length); i++) {
+        const s = surface.series[i]!
+        const color = s.color || SERIES_COLORS[i % SERIES_COLORS.length]!
+        const valid = s.values.filter((v) => Number.isFinite(v))
+        const min = valid.length ? Math.min(...valid) : 0
+        const max = valid.length ? Math.max(...valid) : 0
+        const last = valid.length ? valid[valid.length - 1]! : 0
+        const unit = surface.unit ? ` ${surface.unit}` : ""
+        const y = legendArea.y + i
+        const x1 = text(frame, legendArea.x + 1, y, `● ${s.name}`, { fg: color as `#${string}`, bold: true }, legendArea)
+        const stats = `  last ${last.toFixed(2)}${unit}  ·  min ${min.toFixed(2)}  ·  max ${max.toFixed(2)}  (${valid.length} pts)`
+        text(frame, x1, y, truncate(stats, Math.max(0, legendArea.x + legendArea.columns - x1)), frame.theme.muted, legendArea)
+      }
+    }
+    if (sepRow) rule(frame, sepRow.y, sepRow)
+
+    if (chartArea && chartArea.rows >= 3) {
+      const chart = getChart(surface.id)
+      chart.draw(frame, inset(chartArea, [0, 1]), {
+        series: surface.series.map((s, i) => ({
+          values: s.values,
+          style: { fg: (s.color || SERIES_COLORS[i % SERIES_COLORS.length]!) as `#${string}` },
+        })),
+        min: surface.min,
+        max: surface.max,
+        format: (v) => `${Number(v.toFixed(2))}${surface.unit ? surface.unit : ""}`,
+      })
+    }
+
+    if (sparkRow && sparkRow.rows >= 1 && surface.series[0]) {
+      drawSparkline(frame, inset(sparkRow, [0, 1]), surface.series[0].values, {
+        style: { fg: (surface.series[0].color || SERIES_COLORS[0]) as `#${string}` },
+      })
+    }
+
+    if (captionRow && surface.caption) {
+      text(frame, captionRow.x + 1, captionRow.y, truncate(surface.caption, captionRow.columns - 2), frame.theme.muted, captionRow)
+    }
+    if (noteArea && notesRows > 0) drawNotesStrip(frame, noteArea, surface)
+  }
+
+  function drawLogSurface(frame: Frame, body: Rect, surface: LogSurface) {
+    const notesRows = surface.notes.length > 0 ? Math.min(4, surface.notes.length + 1) : 0
+    const showFilterBar = filterFocused || surface.filter.length > 0
+    const [filterRow, sepRow, logArea, noteArea] = split(body, "rows", [
+      showFilterBar ? 1 : 0,
+      showFilterBar ? 1 : 0,
+      -1,
+      notesRows,
+    ])
+
+    const filter = getFilter(`log-${surface.id}`)
+    filter.update(surface.lines, surface.filter)
+    const count = surface.filter ? filter.count : surface.lines.length
+
+    const renderFilter = () => {
+      if (!showFilterBar || !filterRow) return
+      text(frame, filterRow.x + 1, filterRow.y, "/", frame.theme.primary, filterRow)
+      const countText = `${count}/${surface.lines.length} lines`
+      const cw = widthOf(countText)
+      text(frame, filterRow.x + filterRow.columns - cw - 1, filterRow.y, countText, frame.theme.muted, filterRow)
+      Input.Root(
+        frame,
+        {
+          id: `log-filter-${surface.id}`,
+          label: "Filter log",
+          value: surface.filter,
+          placeholder: "Filter log lines… (Esc to return)",
+          onValueChange: (val) => {
+            surface.filter = val
+          },
+          onSubmit: () => {
+            filterFocused = false
+            frame.focused = ""
+          },
+        },
+        (root) =>
+          Input.Field(root, {
+            x: filterRow.x + 3,
+            y: filterRow.y,
+            columns: Math.max(8, filterRow.columns - cw - 5),
+            rows: 1,
+          }),
+      )
+      if (sepRow) rule(frame, sepRow.y, sepRow)
+    }
+
+    const renderLog = () => {
+      if (!logArea || logArea.rows <= 0) return
+      ScrollArea.Root(
+        frame,
+        {
+          id: `log-scroll-${surface.id}`,
+          label: `${surface.title} log`,
+          total: count,
+          stickToEnd: surface.stickToEnd,
+        },
+        (area) =>
+          ScrollArea.Viewport(area, inset(logArea, [0, 1]), (vp) => {
+            const offset = vp.api.offset()
+            for (let row = 0; row < vp.rect.rows && offset + row < count; row++) {
+              const idx = surface.filter ? filter.at(offset + row) : offset + row
+              const line = surface.lines[idx] ?? ""
+              drawMatches(frame, vp.rect.x, vp.rect.y + row, line, surface.filter, 0, vp.rect)
+            }
+          }),
+      )
+    }
+
+    if (filterFocused) {
+      renderFilter()
+      renderLog()
+    } else {
+      renderLog()
+      renderFilter()
+    }
+
+    if (noteArea && notesRows > 0) drawNotesStrip(frame, noteArea, surface)
+  }
+
+  function drawAskSurface(frame: Frame, body: Rect, surface: AskSurface) {
+    const pad = inset(body, [1, 2])
+    if (pad.rows < 4 || pad.columns < 12) return
+
+    const isPending = surface.answer.status === "pending"
+    const badge =
+      surface.answer.status === "pending"
+        ? "● ACTION REQUIRED"
+        : surface.answer.status === "submitted"
+          ? "✓ ANSWERED"
+          : "× CANCELLED"
+    const badgeStyle: StyleInput =
+      surface.answer.status === "pending"
+        ? { fg: "#f5a623", bold: true }
+        : surface.answer.status === "submitted"
+          ? frame.theme.success
+          : frame.theme.destructive
+
+    const md = getMarkdown(frame)
+    const contextLines = surface.context ? md.lines(surface.context, pad.columns) : []
+    const maxContext = Math.min(contextLines.length, Math.max(0, Math.floor(pad.rows * 0.35)))
+    const notesRows = surface.notes.length > 0 ? Math.min(4, surface.notes.length + 1) : 0
+
+    const [badgeRow, promptRow, ctxArea, gapRow, widgetArea, noteArea] = split(pad, "rows", [
+      1,
+      2,
+      maxContext,
+      1,
+      -1,
+      notesRows,
+    ])
+
+    if (badgeRow) {
+      text(frame, badgeRow.x, badgeRow.y, badge, badgeStyle, badgeRow)
+      if (!isPending && surface.answer.status === "submitted") {
+        const valText = `  → ${truncate(JSON.stringify(surface.answer.value), Math.max(8, badgeRow.columns - 20))}`
+        text(frame, badgeRow.x + widthOf(badge), badgeRow.y, valText, frame.theme.heading, badgeRow)
+      }
+    }
+
+    if (promptRow) {
+      const promptLines = md.lines(`**${surface.prompt}**`, promptRow.columns)
+      drawLines(frame, promptRow, promptLines, 0)
+    }
+
+    if (ctxArea && maxContext > 0) {
+      drawLines(frame, ctxArea, contextLines, 0)
+    }
+    if (gapRow) rule(frame, gapRow.y, gapRow)
+
+    if (widgetArea && widgetArea.rows > 0) {
+      if (surface.mode === "select" || surface.mode === "confirm") {
+        const hint = isPending
+          ? "↑/↓ move · Enter submit · Esc cancel"
+          : "Answered (press Enter again to update)"
+        text(frame, widgetArea.x, widgetArea.y, hint, frame.theme.muted, widgetArea)
+        const listRect: Rect = {
+          x: widgetArea.x,
+          y: widgetArea.y + 1,
+          columns: widgetArea.columns,
+          rows: Math.max(1, widgetArea.rows - 1),
+        }
+        Listbox.Root(
+          frame,
+          {
+            id: `ask-select-${surface.id}`,
+            label: surface.prompt,
+            items: surface.options,
+            value: surface.draftSelect,
+            onHighlight: (val) => {
+              surface.draftSelect = val
+            },
+            onValueChange: (val, details) => {
+              // Human-only gate: reject any agent-sourced submission.
+              if (details.source === "agent") return
+              surface.draftSelect = val
+              if (surface.mode === "confirm") {
+                store.submitAsk(surface.id, val === "confirm")
+              } else {
+                store.submitAsk(surface.id, val)
+              }
+            },
+          },
+          (root) => Listbox.Content(root, listRect),
+        )
+      } else if (surface.mode === "multiselect") {
+        const hint = "↑/↓ move · Space toggle · Enter submit · Esc cancel"
+        text(frame, widgetArea.x, widgetArea.y, hint, frame.theme.muted, widgetArea)
+        const listRect: Rect = {
+          x: widgetArea.x,
+          y: widgetArea.y + 1,
+          columns: widgetArea.columns,
+          rows: Math.max(1, widgetArea.rows - 1),
+        }
+        CheckboxGroup.Root(
+          frame,
+          {
+            id: `ask-multi-${surface.id}`,
+            label: surface.prompt,
+            items: surface.options,
+            value: surface.draftMulti,
+            onValueChange: (vals, details) => {
+              if (details.source === "agent") return
+              surface.draftMulti = [...vals]
+            },
+            onSubmit: (vals, key) => {
+              // `key` is null when an agent or imperative code calls submit(); require real human key.
+              if (!key) return
+              surface.draftMulti = [...vals]
+              store.submitAsk(surface.id, [...vals])
+            },
+          },
+          (root) => CheckboxGroup.Content(root, listRect),
+        )
+      } else {
+        const hint = "Type your answer · Enter submit · Shift+Enter newline · Esc cancel"
+        text(frame, widgetArea.x, widgetArea.y, hint, frame.theme.muted, widgetArea)
+        const boxRect: Rect = {
+          x: widgetArea.x,
+          y: widgetArea.y + 1,
+          columns: widgetArea.columns,
+          rows: Math.max(3, Math.min(8, widgetArea.rows - 1)),
+        }
+        const inside = drawBox(frame.cells, boxRect, { style: frame.styles.style(frame.theme.border) })
+        Textarea.Root(
+          frame,
+          {
+            id: `ask-text-${surface.id}`,
+            label: surface.prompt,
+            value: surface.draftText,
+            placeholder: surface.placeholder || "Type response…",
+            submitShortcut: "enter",
+            onValueChange: (val, details) => {
+              if (details.source === "agent") return
+              surface.draftText = val
+            },
+            onSubmit: (val, key) => {
+              if (!key) return
+              surface.draftText = val
+              store.submitAsk(surface.id, val)
+            },
+          },
+          (root) => Textarea.Field(root, inside),
+        )
+      }
+    }
+
+    if (noteArea && notesRows > 0) drawNotesStrip(frame, noteArea, surface)
+  }
+
+  function drawFooter(frame: Frame, rect: Rect, active: Surface | undefined) {
+    rule(frame, rect.y, rect)
+    const barY = rect.y + 1
+    if (barY >= rect.y + rect.rows) return
+
+    const now = Date.now()
+    if (store.toast && store.toast.until > now) {
+      const style =
+        store.toast.tone === "success"
+          ? frame.theme.success
+          : store.toast.tone === "error"
+            ? frame.theme.destructive
+            : frame.theme.primary
+      text(frame, rect.x + 1, barY, truncate(store.toast.text, rect.columns - 2), style, rect)
+      return
+    }
+
+    const hints: string[] = []
+    if (!active) {
+      hints.push("d demo", "? help", "q quit")
+    } else {
+      if (store.surfaces.length > 1) hints.push(`1-${Math.min(9, store.surfaces.length)} tabs`)
+      if (active.kind === "table" || active.kind === "log") hints.push("/ filter")
+      if (active.kind === "table") hints.push("r sort", "y copy")
+      if (active.kind === "file" || active.kind === "image") hints.push("o open")
+      if (active.kind === "markdown" && active.checklist.length > 0) hints.push("Tab checks")
+      hints.push("n note", "s send")
+      if (active.origin?.paneId) hints.push("g origin")
+      hints.push("w close", "?")
+    }
+    text(frame, rect.x + 1, barY, truncate(hints.join(" · "), rect.columns - 2), frame.theme.muted, rect)
+  }
+
+  function drawOverlays(frame: Frame) {
+    if (noteDialogOpen) {
+      const active = store.activeSurface()
+      const dialogRect = center(frame.rect, Math.min(60, Math.max(28, frame.rect.columns - 6)), 7)
+      Dialog.Root(
+        frame,
+        {
+          id: "note-dialog",
+          label: "Add note",
+          title: `Note on ${active ? truncate(active.title, 26) : "surface"}`,
+          open: noteDialogOpen,
+          onOpenChange: (open) => {
+            noteDialogOpen = open
+          },
+        },
+        (dlg) =>
+          Dialog.Content(dlg, dialogRect, (content) => {
+            const inner = inset(content.rect, [0, 1])
+            text(frame, inner.x, inner.y, "Leave feedback for the agent (Enter saves, Esc closes):", frame.theme.muted, inner)
+            Input.Root(
+              frame,
+              {
+                id: "note-input",
+                label: "Note text",
+                value: noteDraft,
+                placeholder: "e.g. skip step 3, check p99 spike…",
+                onValueChange: (val) => {
+                  noteDraft = val
+                },
+                onSubmit: (val) => {
+                  if (active && store.addNote(active.id, val)) {
+                    store.setToast("Note saved (press 's' to push to agent pane)", "success")
+                  }
+                  noteDraft = ""
+                  noteDialogOpen = false
+                },
+              },
+              (root) =>
+                Input.Field(root, {
+                  x: inner.x,
+                  y: inner.y + 2,
+                  columns: Math.max(8, inner.columns),
+                  rows: 1,
+                }),
+            )
+          }),
+      )
+    }
+
+    if (helpOpen) {
+      const helpRect = center(frame.rect, Math.min(64, Math.max(34, frame.rect.columns - 6)), Math.min(18, frame.rect.rows - 2))
+      Dialog.Root(
+        frame,
+        {
+          id: "help-dialog",
+          label: "Keyboard shortcuts",
+          title: "bypane · Shortcuts",
+          open: helpOpen,
+          onOpenChange: (open) => {
+            helpOpen = open
+          },
+        },
+        (dlg) =>
+          Dialog.Content(dlg, helpRect, (content) => {
+            const inner = inset(content.rect, [0, 1])
+            const rows: [string, string][] = [
+              ["1–9 / [ / ]", "Switch surfaces (or click tabs)"],
+              ["Tab", "Cycle focus (body / checklist / filter / tabs)"],
+              ["/  or  Ctrl+F", "Filter table or log lines live"],
+              ["r", "Cycle sort column / direction (tables)"],
+              ["n  or  Ctrl+E", "Attach a note to the active surface"],
+              ["s  or  Ctrl+S", "Push structured feedback back to agent pane"],
+              ["o  or  Ctrl+O", "Open file/image on host (rex open / open)"],
+              ["g", "Jump focus to originating Rex/tmux pane"],
+              ["y", "Copy selected row / path / feedback to clipboard"],
+              ["w  or  Ctrl+W", "Close active surface tab"],
+              ["d", "Load interactive demo workspace"],
+              ["? / Esc", "Toggle / close dialogs"],
+            ]
+            for (let i = 0; i < rows.length && i < inner.rows; i++) {
+              const [k, desc] = rows[i]!
+              text(frame, inner.x, inner.y + i, k, frame.theme.primary, inner)
+              text(frame, inner.x + 16, inner.y + i, truncate(desc, Math.max(8, inner.columns - 16)), frame.theme.muted, inner)
+            }
+          }),
+      )
+    }
+  }
+
+  function view(frame: Frame) {
+    const active = store.activeSurface()
+    const headerRows = store.surfaces.length > 0 ? 3 : 2
+    const [headerRect, bodyRect, footerRect] = split(frame.rect, "rows", [headerRows, -1, 2])
+
+    if (headerRect) drawHeader(frame, headerRect, active)
+
+    // Draw the active surface BEFORE Tabs.List so default keyboard focus lands immediately on the content/ask widget!
+    if (bodyRect && bodyRect.rows > 0) {
+      if (!active) {
+        drawEmptyState(frame, bodyRect)
+      } else if (active.kind === "markdown") {
+        drawMarkdownSurface(frame, bodyRect, active)
+      } else if (active.kind === "file") {
+        drawFileSurface(frame, bodyRect, active)
+      } else if (active.kind === "image") {
+        drawImageSurface(frame, bodyRect, active)
+      } else if (active.kind === "table") {
+        drawTableSurface(frame, bodyRect, active)
+      } else if (active.kind === "chart") {
+        drawChartSurface(frame, bodyRect, active)
+      } else if (active.kind === "log") {
+        drawLogSurface(frame, bodyRect, active)
+      } else if (active.kind === "ask") {
+        drawAskSurface(frame, bodyRect, active)
+      }
+    }
+
+    if (headerRect) drawTabsBar(frame, headerRect)
+    if (footerRect) drawFooter(frame, footerRect, active)
+    drawOverlays(frame)
+  }
+
+  function triggerSendFeedback(frame: Frame, active: Surface) {
+    const summary = formatFeedbackSummary(active)
+    const res = hooks.onSendFeedback
+      ? hooks.onSendFeedback(active, summary)
+      : sendToOriginPane(active.origin, summary)
+    if (res.ok) {
+      store.setToast(`Sent feedback via ${res.via}`, "success")
+    } else {
+      frame.copy(summary)
+      store.setToast("Copied feedback to clipboard (no mux origin pane)", "info")
+    }
+  }
+
+  function triggerOpenExternal(active: Surface) {
+    if (active.kind !== "file" && active.kind !== "image") {
+      store.setToast("Only file and image surfaces can be opened externally", "info")
+      return
+    }
+    const res = hooks.onOpenExternal ? hooks.onOpenExternal(active.path) : openExternally(active.path)
+    if (res.ok) {
+      store.setToast(`Opened via ${res.via}: ${active.title}`, "success")
+    } else {
+      store.setToast(`Open failed: ${res.error ?? "unknown error"}`, "error")
+    }
+  }
+
+  function keys(key: Key, frame: Frame): boolean {
+    const active = store.activeSurface()
+
+    // Escape exits filter bar or cancels a pending ask if nothing else trapped it.
+    if (key.name === "escape") {
+      if (filterFocused) {
+        filterFocused = false
+        frame.focused = ""
+        return true
+      }
+      if (active && active.kind === "ask" && active.answer.status === "pending") {
+        store.cancelAsk(active.id)
+        return true
+      }
+      return false
+    }
+
+    // Ctrl shortcuts work reliably even from inside Lists / Tables (never collide with typeahead or Ctrl+N/P nav).
+    if ((matchesShortcut(key, "ctrl+e") || matchesShortcut(key, "alt+n")) && active) {
+      noteDraft = ""
+      noteDialogOpen = true
+      frame.focused = ""
+      return true
+    }
+    if (matchesShortcut(key, "ctrl+s") && active) {
+      triggerSendFeedback(frame, active)
+      return true
+    }
+    if (matchesShortcut(key, "ctrl+o") && active) {
+      triggerOpenExternal(active)
+      return true
+    }
+    if (matchesShortcut(key, "ctrl+w") && active) {
+      store.close(active.id)
+      filterFocused = false
+      frame.focused = ""
+      return true
+    }
+    if (matchesShortcut(key, "ctrl+f") && active && (active.kind === "table" || active.kind === "log")) {
+      filterFocused = true
+      frame.focused = ""
+      return true
+    }
+
+    if (key.name !== "char" || key.ctrl || key.alt) {
+      return false
+    }
+
+    const ch = key.text
+    if (ch === "?") {
+      helpOpen = !helpOpen
+      return true
+    }
+    if (ch === "[") {
+      filterFocused = false
+      return store.focusDelta(-1)
+    }
+    if (ch === "]") {
+      filterFocused = false
+      return store.focusDelta(1)
+    }
+    if (ch >= "1" && ch <= "9") {
+      const idx = Number(ch) - 1
+      if (idx < store.surfaces.length) {
+        filterFocused = false
+        return store.focusIndex(idx)
+      }
+    }
+    if (ch === "/" && active && (active.kind === "table" || active.kind === "log")) {
+      filterFocused = true
+      frame.focused = ""
+      return true
+    }
+    if (ch === "n" && active) {
+      noteDraft = ""
+      noteDialogOpen = true
+      frame.focused = ""
+      return true
+    }
+    if (ch === "s" && active) {
+      triggerSendFeedback(frame, active)
+      return true
+    }
+    if (ch === "o" && active) {
+      triggerOpenExternal(active)
+      return true
+    }
+    if (ch === "g" && active?.origin?.paneId) {
+      const res = hooks.onFocusOrigin ? hooks.onFocusOrigin(active) : focusOriginPane(active.origin)
+      store.setToast(res.ok ? `Focused origin via ${res.via}` : `Focus failed: ${res.error}`, res.ok ? "info" : "error")
+      return true
+    }
+    if (ch === "y" && active) {
+      const textToCopy =
+        active.kind === "file" || active.kind === "image"
+          ? active.path
+          : formatFeedbackSummary(active)
+      frame.copy(textToCopy)
+      store.setToast("Copied to clipboard", "success", 1800)
+      return true
+    }
+    if (ch === "r" && active?.kind === "table" && active.columns.length > 0) {
+      if (active.sortColumn < 0) {
+        active.sortColumn = 0
+        active.sortDir = "asc"
+      } else if (active.sortDir === "asc") {
+        active.sortDir = "desc"
+      } else {
+        active.sortColumn = (active.sortColumn + 1) % active.columns.length
+        active.sortDir = "asc"
+      }
+      const col = active.columns[active.sortColumn]
+      store.setToast(`Sorted by ${col?.label ?? ""} (${active.sortDir})`, "info", 1600)
+      return true
+    }
+    if (ch === "w" && active) {
+      store.close(active.id)
+      filterFocused = false
+      return true
+    }
+    if (ch === "d" && store.surfaces.length === 0) {
+      loadDemoSurfaces(store)
+      store.setToast("Loaded demo workspace", "success", 2000)
+      return true
+    }
+    if (ch === "q" && key.alone) {
+      hooks.onQuit?.()
+      return true
+    }
+
+    return false
+  }
+
+  function allowAgentStep(step: AgentAction): boolean {
+    // Strictly prevent agents from answering or submitting human-only `ask` gates or editing human notes.
+    if (step.ref.startsWith("ask-")) {
+      return step.action === "highlight" || step.action === "focus"
+    }
+    if (step.ref.startsWith("note-") || step.component === "dialog") {
+      return false
+    }
+    // Also block untargeted key presses/typing while a pending ask surface is active.
+    const active = store.activeSurface()
+    if (!step.ref && active?.kind === "ask" && active.answer.status === "pending") {
+      return false
+    }
+    return true
+  }
+
+  return { view, keys, allowAgentStep }
+}
