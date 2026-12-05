@@ -1,22 +1,18 @@
 #!/usr/bin/env node
 /**
- * Choreographed ~15s live Rex demo for recording bypane in action.
+ * Choreographed live Rex demo for recording bypane in action (~24s at default pace).
  *
  * Everything is real:
  *   - Real `rex split` auto-docking of `bypane` on the right
- *   - Real `rex send-key` interactions (checkbox toggle, note dialog, tab glide, table filter, ask submit)
+ *   - Real `rex send-key` interactions (checkbox toggle, note dialog, Markdown scroll, table filter, ask submit)
  *   - Real `s` push-back arriving in this pane's stdin via `rex send`
  *   - Real blocking `ask_wait` IPC resolving when the decision tab is submitted
  *
  * Usage (in a clean Rex tab/window):
  *   node scripts/record-demo.ts
- *   node scripts/record-demo.ts --countdown 5
+ *   node scripts/record-demo.ts --countdown 3 --pace 1.15
  */
 import { execFileSync } from "node:child_process"
-import { writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { createDemoPng } from "../src/demo.ts"
 import { sendIpc } from "../src/ipc.ts"
 import { detectCallerOrigin, detectRexIdentity, resolveSessionKey } from "../src/multiplexer.ts"
 import type { PresentAskInput, PresentInput } from "../src/types.ts"
@@ -37,7 +33,7 @@ const A = {
   border: "\x1b[38;2;70;80;102m",
 }
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+const rawSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 function argNum(name: string, fallback: number): number {
   const idx = process.argv.indexOf(`--${name}`)
@@ -60,11 +56,11 @@ function writeln(s = ""): void {
   process.stdout.write(`${s}\n`)
 }
 
-async function typeLine(text: string, prefix: string, color: string, charDelayMs = 20): Promise<void> {
+async function typeLine(text: string, prefix: string, color: string, charDelayMs: number): Promise<void> {
   write(prefix)
   for (const ch of text) {
     write(`${color}${ch}${A.reset}`)
-    await sleep(charDelayMs)
+    await rawSleep(charDelayMs)
   }
   writeln()
 }
@@ -106,6 +102,13 @@ function sendTextTo(blockId: string, text: string): void {
   })
 }
 
+async function typeIntoBlock(blockId: string, text: string, charDelayMs: number): Promise<void> {
+  for (const ch of text) {
+    sendTextTo(blockId, ch)
+    await rawSleep(charDelayMs)
+  }
+}
+
 function renderFeedbackCard(raw: string): void {
   const inner = Math.max(36, Math.min(58, (process.stdout.columns || 56) - 6))
   const label = "pushed from bypane (s)"
@@ -132,6 +135,8 @@ async function main(): Promise<void> {
   }
 
   const countdownSec = argNum("countdown", 3)
+  const pace = Math.max(0.5, argNum("pace", 1.15))
+  const wait = (ms: number) => rawSleep(Math.round(ms * pace))
   const autoExit = hasFlag("auto-exit")
   const session = resolveSessionKey()
   const origin = detectCallerOrigin("agent")
@@ -184,7 +189,7 @@ async function main(): Promise<void> {
         const resolve = feedbackResolver
         feedbackResolver = null
         if (resolve) resolve(incomingFeedback)
-      }, 140)
+      }, 160)
     }
   })
 
@@ -193,7 +198,7 @@ async function main(): Promise<void> {
   if (stale) {
     try {
       sendTextTo(stale, "q")
-      await sleep(300)
+      await rawSleep(350)
     } catch {
       // Ignore.
     }
@@ -205,31 +210,27 @@ async function main(): Promise<void> {
   for (let c = countdownSec; c > 0; c--) {
     write(A.clear)
     writeln()
-    writeln(`  ${A.accent}${A.bold}◈ bypane × Rex — 15s demo${A.reset}`)
+    writeln(`  ${A.accent}${A.bold}◈ bypane × Rex — live demo${A.reset}`)
     writeln(`  ${A.muted}Start recording now · action begins in ${A.white}${A.bold}${c}${A.reset}${A.muted}…${A.reset}`)
-    await sleep(1000)
+    await rawSleep(1000)
   }
 
-  // ── 0.0s: Clean coding-agent pane ─────────────────────────────────────────
+  // ── Step 1: Clean coding-agent pane ───────────────────────────────────────
   write(A.clear)
   writeln(`  ${A.muted}agent · main · rex${A.reset}`)
   writeln(`  ${A.border}${"─".repeat(44)}${A.reset}`)
   writeln()
   await typeLine(
-    "Prep the v0.2 release plan, benchmarks, and preview.",
+    "Prep the v0.2 release plan, notes, and benchmarks.",
     `  ${A.accent}${A.bold}❯ ${A.reset}`,
     A.white,
-    18,
+    Math.round(18 * pace),
   )
-  await sleep(250)
+  await wait(300)
   writeln()
   writeln(`  ${A.accent}●${A.reset} ${A.muted}Opening bypane beside your chat…${A.reset}`)
 
-  // Prepare synthetic PNG for tab 2
-  const demoPngPath = join(tmpdir(), `bypane-rex-demo-${process.getuid?.() ?? 0}.png`)
-  writeFileSync(demoPngPath, createDemoPng(180, 108))
-
-  // ── 1.5s: Auto-dock bypane on the right & push surfaces ───────────────────
+  // ── Step 2: Auto-dock bypane on the right & push surfaces ─────────────────
   const surfaces: PresentInput[] = [
     {
       id: "demo-plan",
@@ -249,13 +250,30 @@ async function main(): Promise<void> {
       ].join("\n"),
     },
     {
-      id: "demo-image",
-      kind: "image",
-      title: "preview.png",
-      path: demoPngPath,
-      caption: "Inline PNG via Kitty/Ghostty graphics · press [o] for rex open",
+      id: "demo-notes",
+      kind: "markdown",
+      title: "Release Notes",
       origin,
       focus: false,
+      content: [
+        "# @bypane/cli v0.2",
+        "",
+        "A ~2 ms native companion pane beside your terminal agent — no Electron, no browser, zero runtime bloat.",
+        "",
+        "## Highlights",
+        "",
+        "- **One-key feedback (`s`)**: sends checked tasks, notes, and table selections straight into your agent pane via `rex send`.",
+        "- **Smooth Rex integration**: auto-splits beside chat without stealing focus and opens remote files locally with `rex open` (`o`).",
+        "- **Human-gated decisions**: agents suggest a default, while only your keypress or click can submit.",
+        "",
+        "## One-command setup",
+        "",
+        "```bash",
+        "npx @bypane/cli setup",
+        "```",
+        "",
+        "Installs `bypane` on `PATH`, adds the agent skill to Claude Code, Codex, and OpenCode, and saves your split layout.",
+      ].join("\n"),
     },
     {
       id: "demo-table",
@@ -295,7 +313,7 @@ async function main(): Promise<void> {
     await sendIpc(session, { id: `demo-${i}`, op: "present", payload: surfaces[i]! }, { autoDock: i === 0 })
   }
 
-  // Launch a REAL blocking `ask_wait` in the background (tab 5, unfocused until we jump to it!)
+  // Launch a REAL blocking `ask_wait` in the background (tab 5, unfocused until we jump to it)
   const askPayload: PresentAskInput = {
     id: "demo-ask",
     kind: "ask",
@@ -312,8 +330,8 @@ async function main(): Promise<void> {
   }
   const askPromise = sendIpc(
     session,
-    { id: "demo-ask-wait", op: "ask_wait", payload: askPayload, timeoutMs: 25_000 },
-    { autoDock: false, timeoutMs: 26_000 },
+    { id: "demo-ask-wait", op: "ask_wait", payload: askPayload, timeoutMs: 60_000 },
+    { autoDock: false, timeoutMs: 62_000 },
   )
 
   bypaneBlockId = findBypaneBlockInWindow(rex.windowId, rex.blockId)
@@ -323,26 +341,26 @@ async function main(): Promise<void> {
     process.exit(1)
   }
 
-  writeln(`  ${A.green}✓${A.reset} ${A.muted}Pushed 5 surfaces to bypane (plan · preview · table · chart · ask)${A.reset}`)
-  await sleep(900)
+  writeln(`  ${A.green}✓${A.reset} ${A.muted}Pushed 5 surfaces to bypane (plan · notes · table · chart · ask)${A.reset}`)
+  await wait(1000)
 
-  // ── 3.0s: Toggle checklist item live on tab 1 ─────────────────────────────
+  // ── Step 3: Toggle checklist item live on tab 1 ───────────────────────────
   sendKeyTo(bypaneBlockId, "tab")
-  await sleep(300)
+  await wait(350)
   sendKeyTo(bypaneBlockId, "down")
-  await sleep(220)
+  await wait(280)
   sendKeyTo(bypaneBlockId, "down")
-  await sleep(250)
+  await wait(320)
   sendKeyTo(bypaneBlockId, "space")
-  await sleep(650)
+  await wait(750)
 
-  // ── 4.5s: Add a quick note (Ctrl+E) & push feedback back (`Ctrl+S` -> rex send) ──
+  // ── Step 4: Add a quick note (Ctrl+E) & push feedback back (Ctrl+S -> rex send) ──
   sendKeyTo(bypaneBlockId, "ctrl+e")
-  await sleep(320)
-  sendTextTo(bypaneBlockId, "Ship native binary alongside npm")
-  await sleep(400)
+  await wait(380)
+  await typeIntoBlock(bypaneBlockId, "Ship native binary alongside npm", Math.round(22 * pace))
+  await wait(450)
   sendKeyTo(bypaneBlockId, "enter")
-  await sleep(450)
+  await wait(550)
 
   const feedbackPromise = new Promise<string>((resolve) => {
     incomingFeedback = ""
@@ -353,40 +371,43 @@ async function main(): Promise<void> {
         feedbackResolver = null
         r(incomingFeedback)
       }
-    }, 1500)
+    }, 2000)
   })
   sendKeyTo(bypaneBlockId, "ctrl+s")
   const received = await feedbackPromise
   if (received.trim()) {
     renderFeedbackCard(received)
   }
-  await sleep(900)
+  await wait(1150)
 
-  // ── 7.5s: Glide across QuickLook PNG (tab 2) & Braille Chart (tab 4) ──────
+  // ── Step 5: Markdown Release Notes (tab 2) with smooth scroll ─────────────
   sendTextTo(bypaneBlockId, "2")
-  await sleep(1400)
-
-  sendTextTo(bypaneBlockId, "4")
-  await sleep(1400)
-
-  // ── 10.3s: Jump to Benchmarks table (tab 3) & filter live `/` ─────────────
-  sendTextTo(bypaneBlockId, "3")
-  await sleep(550)
-  sendKeyTo(bypaneBlockId, "ctrl+f")
-  await sleep(250)
-  for (const ch of "scriptc") {
-    sendTextTo(bypaneBlockId, ch)
-    await sleep(65)
+  await wait(950)
+  for (let i = 0; i < 4; i++) {
+    sendKeyTo(bypaneBlockId, "down")
+    await wait(160)
   }
-  await sleep(500)
-  sendKeyTo(bypaneBlockId, "enter")
-  await sleep(550)
+  await wait(850)
 
-  // ── 12.6s: Jump to Human-Gated Decision (tab 5) & approve! ────────────────
+  // ── Step 6: Braille latency chart (tab 4) ─────────────────────────────────
+  sendTextTo(bypaneBlockId, "4")
+  await wait(1550)
+
+  // ── Step 7: Benchmarks table (tab 3) & live filter `/` ────────────────────
+  sendTextTo(bypaneBlockId, "3")
+  await wait(700)
+  sendKeyTo(bypaneBlockId, "ctrl+f")
+  await wait(320)
+  await typeIntoBlock(bypaneBlockId, "scriptc", Math.round(68 * pace))
+  await wait(600)
+  sendKeyTo(bypaneBlockId, "enter")
+  await wait(700)
+
+  // ── Step 8: Human-Gated Decision (tab 5) & approve ────────────────────────
   sendTextTo(bypaneBlockId, "5")
-  await sleep(750)
+  await wait(900)
   sendKeyTo(bypaneBlockId, "down")
-  await sleep(420)
+  await wait(550)
   sendKeyTo(bypaneBlockId, "enter")
 
   const askRes = await askPromise
@@ -403,9 +424,8 @@ async function main(): Promise<void> {
   writeln(`  ${A.green}${A.bold}✓ Decision approved:${A.reset} ${A.white}${answerVal}${A.reset}`)
   writeln(`  ${A.muted}  npx @bypane/cli setup  ·  github.com/vladzima/bypane${A.reset}`)
 
-  // Hold clean final frame (~2s in auto-exit mode, or until keypress when recording manually)
   if (autoExit) {
-    await sleep(1500)
+    await wait(1200)
     cleanup()
     process.exit(0)
   } else {
