@@ -361,7 +361,7 @@ test("Skill repo file matches embedded SKILL.md, installs/removes safely, and se
       overrideHome: fakeHome,
       installCli: () => {
         installCalled++
-        return { status: "installed", via: "npm install -g bypane" }
+        return { status: "installed", via: "npm install -g @bypane/cli" }
       },
     })
     assert.equal(installCalled, 1)

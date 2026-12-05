@@ -47,6 +47,8 @@ export interface CliInstallResult {
   error?: string
 }
 
+const NPM_PACKAGE = "@bypane/cli"
+
 export function installBypanePermanently(overrideHome?: string): CliInstallResult {
   if (isBypaneOnPath()) {
     return { status: "already_installed" }
@@ -58,12 +60,12 @@ export function installBypanePermanently(overrideHome?: string): CliInstallResul
 
   // 1. Try standard global npm install first.
   try {
-    execFileSync("npm", ["install", "-g", "bypane", "--no-audit", "--no-fund"], {
+    execFileSync("npm", ["install", "-g", NPM_PACKAGE, "--no-audit", "--no-fund"], {
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 45_000,
     })
     if (isBypaneOnPath()) {
-      return { status: "installed", via: "npm install -g bypane" }
+      return { status: "installed", via: `npm install -g ${NPM_PACKAGE}` }
     }
   } catch {
     // Fall through to user-local prefix install (handles root-owned global npm / EACCES cleanly).
@@ -78,7 +80,7 @@ export function installBypanePermanently(overrideHome?: string): CliInstallResul
 
   try {
     mkdirSync(prefix, { recursive: true })
-    execFileSync("npm", ["install", "--prefix", prefix, "bypane", "--no-audit", "--no-fund"], {
+    execFileSync("npm", ["install", "--prefix", prefix, NPM_PACKAGE, "--no-audit", "--no-fund"], {
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 45_000,
     })
@@ -109,7 +111,12 @@ function mcpCommandSpec(
     return { command: "bypane", args: ["mcp"], shell: "bypane mcp", viaNpx: false }
   }
   if (!isTs) {
-    return { command: "npx", args: ["-y", "bypane", "mcp"], shell: "npx -y bypane mcp", viaNpx: true }
+    return {
+      command: "npx",
+      args: ["-y", NPM_PACKAGE, "mcp"],
+      shell: `npx -y ${NPM_PACKAGE} mcp`,
+      viaNpx: true,
+    }
   }
   const cliPath = fileURLToPath(new URL("./cli.ts", import.meta.url))
   return { command: "node", args: [cliPath, "mcp"], shell: `node ${cliPath} mcp`, viaNpx: false }
@@ -260,7 +267,7 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
     process.stdout.write(`  ${styled(ANSI.green, "✓")} CLI ready on PATH (\`bypane\`)\n`)
   } else if (installRes.status === "failed") {
     process.stdout.write(
-      `  ${styled(ANSI.amber, "!")} Could not install \`bypane\` globally (${installRes.error ?? "offline"}) — falling back to \`npx -y bypane\`\n`,
+      `  ${styled(ANSI.amber, "!")} Could not install \`bypane\` globally (${installRes.error ?? "offline"}) — falling back to \`npx -y ${NPM_PACKAGE}\`\n`,
     )
   }
   process.stdout.write(

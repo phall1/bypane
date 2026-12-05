@@ -52,7 +52,7 @@ same workspace socket).
 
 ### CLI commands
 
-If `bypane` is not on `PATH`, prefix commands with `npx -y bypane ...`.
+If `bypane` is not on `PATH`, prefix commands with `npx -y @bypane/cli ...`.
 
 ```bash
 # Show Markdown, code with highlighted lines, PNG images, or binary QuickLook

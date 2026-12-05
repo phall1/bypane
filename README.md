@@ -31,7 +31,7 @@ Requires Node.js 24+.
 ### Option 1: One command
 
 ```bash
-npx bypane setup
+npx @bypane/cli setup
 ```
 
 The inline setup wizard installs `bypane` permanently on your `PATH`, adds the `bypane` skill to your agent folders (all pre-checked), lets you pick how `bypane` auto-splits in Rex or tmux, prints optional MCP config, and offers to launch a live demo pane.
@@ -40,12 +40,12 @@ The inline setup wizard installs `bypane` permanently on your `PATH`, adds the `
 
 Copy and paste this into Claude Code, Codex, OpenCode, or Antigravity:
 
-> Run `npx -y bypane setup --yes` so `bypane` and its agent skill are installed and configured, then run `bypane demo` so I can try it.
+> Run `npx -y @bypane/cli setup --yes` so `bypane` and its agent skill are installed and configured, then run `bypane demo` so I can try it.
 
 ### Try the demo without configuring anything
 
 ```bash
-npx bypane --demo
+npx @bypane/cli --demo
 ```
 
 ## Keyboard Shortcuts
@@ -76,7 +76,7 @@ npx bypane --demo
 | Runtime | Startup | Peak RAM | Size |
 | :--- | ---: | ---: | ---: |
 | Native binary (`scriptc`) | ~2 ms | ~4 MB | ~2 MB |
-| Node.js 24 (`npx bypane`) | ~90 ms | ~96 MB | Node runtime |
+| Node.js 24 (`npx @bypane/cli`) | ~90 ms | ~96 MB | Node runtime |
 
 Every frame is diffed cell-by-cell so idle panes use zero CPU and scrolling/filtering stays crisp at 60 fps. To compile a standalone native binary locally (requires `clang` + `lld`):
 
@@ -86,7 +86,7 @@ npm run build:native
 
 ### CLI Reference
 
-Agents and shell scripts can push tabs directly from the command line (prefix with `npx -y` if not installed globally):
+Agents and shell scripts can push tabs directly from the command line (or `npx -y @bypane/cli ...` if not installed globally):
 
 ```bash
 # Show Markdown, code with highlighted lines, PNG images, or binary QuickLook
@@ -116,7 +116,7 @@ bypane skill setup | status | show | remove
 
 ### MCP Server (Optional)
 
-Agents can use `bypane` via the installed skill and CLI alone, or connect over MCP (`bypane mcp` or `npx -y bypane mcp`) for structured tools:
+Agents can use `bypane` via the installed skill and CLI alone, or connect over MCP (`bypane mcp` or `npx -y @bypane/cli mcp`) for structured tools:
 
 - `bypane_present`: create or update `markdown`, `file`, `image`, `table`, `chart`, or `log` tabs
 - `bypane_append_log`: append lines to an open log tab

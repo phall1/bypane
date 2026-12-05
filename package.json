@@ -1,5 +1,5 @@
 {
-  "name": "bypane",
+  "name": "@bypane/cli",
   "version": "0.1.0",
   "description": "A companion terminal pane beside your coding agent for interactive plans, checklists, QuickLook files/images, tables, charts, decisions, and one-key feedback push-back.",
   "type": "module",
