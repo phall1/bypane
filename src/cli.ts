@@ -86,6 +86,7 @@ function parseArgv(argv: string[]): ParsedArgs {
           key === "no-wait" ||
           key === "no-dock" ||
           key === "no-focus" ||
+          key === "no-install" ||
           key === "raw"
         if (!isBoolFlag && next !== undefined && !next.startsWith("-")) {
           setFlag(key, next)
@@ -423,6 +424,7 @@ async function main(): Promise<void> {
   if (parsed.command === "setup") {
     await runSetupWizard({
       yes: Boolean(parsed.flags.yes),
+      skipInstall: Boolean(parsed.flags["no-install"]),
       onLaunchDemo: async () => {
         await pushDemoToSession(session, origin, reqId, autoDock)
       },

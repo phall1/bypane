@@ -354,8 +354,17 @@ test("Skill repo file matches embedded SKILL.md, installs/removes safely, and se
 
   const fakeHome = mkdtempSync(join(tmpdir(), "bypane-home-"))
   try {
-    // Non-interactive setup wizard writes config + default ~/.agents/skills/bypane/SKILL.md
-    await runSetupWizard({ yes: true, overrideHome: fakeHome })
+    // Non-interactive setup wizard invokes permanent CLI install automatically, writes config + skill
+    let installCalled = 0
+    await runSetupWizard({
+      yes: true,
+      overrideHome: fakeHome,
+      installCli: () => {
+        installCalled++
+        return { status: "installed", via: "npm install -g bypane" }
+      },
+    })
+    assert.equal(installCalled, 1)
     const cfg = loadConfig(fakeHome)
     assert.equal(cfg.autoDock, true)
     assert.equal(cfg.splitDirection, "right")

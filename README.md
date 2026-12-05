@@ -34,15 +34,13 @@ Requires Node.js 24+.
 npx bypane setup
 ```
 
-The inline setup wizard installs the `bypane` skill into your agent folders (all pre-checked), lets you pick how `bypane` auto-splits in Rex or tmux, prints optional MCP config, and offers to launch a live demo pane.
-
-*(Optional: install globally with `npm i -g bypane` if you want bare `bypane` on `PATH` without `npx` startup overhead.)*
+The inline setup wizard installs `bypane` permanently on your `PATH`, adds the `bypane` skill to your agent folders (all pre-checked), lets you pick how `bypane` auto-splits in Rex or tmux, prints optional MCP config, and offers to launch a live demo pane.
 
 ### Option 2: Let your coding agent set it up
 
 Copy and paste this into Claude Code, Codex, OpenCode, or Antigravity:
 
-> Run `npx -y bypane setup --yes` so you have the `bypane` skill and default config, then run `npx -y bypane demo` so I can try it.
+> Run `npx -y bypane setup --yes` so `bypane` and its agent skill are installed and configured, then run `bypane demo` so I can try it.
 
 ### Try the demo without configuring anything
 

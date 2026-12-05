@@ -1,4 +1,7 @@
 import { execFileSync } from "node:child_process"
+import { existsSync, lstatSync, mkdirSync, symlinkSync, unlinkSync } from "node:fs"
+import { homedir } from "node:os"
+import { delimiter, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { confirm, multiselect, select, spinner } from "tui/prompt"
 import { type BypaneConfig, loadConfig, saveConfig, type SplitDirection } from "./config.ts"
@@ -36,27 +39,87 @@ function isBypaneOnPath(): boolean {
   }
 }
 
-function mcpCommandSpec(): { command: string; args: string[]; shell: string; viaNpx: boolean } {
-  const argv1 = process.argv[1] ?? ""
+export interface CliInstallResult {
+  status: "already_installed" | "installed" | "skipped" | "failed"
+  via?: string
+  path?: string
+  pathMissing?: boolean
+  error?: string
+}
+
+export function installBypanePermanently(overrideHome?: string): CliInstallResult {
+  if (isBypaneOnPath()) {
+    return { status: "already_installed" }
+  }
+  // When running directly from a local TypeScript checkout during dev/tests, skip registry install.
+  if (import.meta.url.endsWith(".ts")) {
+    return { status: "skipped", via: "dev-source" }
+  }
+
+  // 1. Try standard global npm install first.
+  try {
+    execFileSync("npm", ["install", "-g", "bypane", "--no-audit", "--no-fund"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 45_000,
+    })
+    if (isBypaneOnPath()) {
+      return { status: "installed", via: "npm install -g bypane" }
+    }
+  } catch {
+    // Fall through to user-local prefix install (handles root-owned global npm / EACCES cleanly).
+  }
+
+  // 2. Durable user-local fallback (~/.local/share/bypane -> ~/.local/bin/bypane).
+  const home = overrideHome || process.env.HOME || homedir()
+  const prefix = join(home, ".local", "share", "bypane")
+  const binDir = join(home, ".local", "bin")
+  const binLink = join(binDir, "bypane")
+  const targetBin = join(prefix, "node_modules", ".bin", "bypane")
+
+  try {
+    mkdirSync(prefix, { recursive: true })
+    execFileSync("npm", ["install", "--prefix", prefix, "bypane", "--no-audit", "--no-fund"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 45_000,
+    })
+    if (!existsSync(targetBin)) {
+      return { status: "failed", error: `Installed prefix missing ${targetBin}` }
+    }
+    mkdirSync(binDir, { recursive: true })
+    try {
+      lstatSync(binLink)
+      unlinkSync(binLink)
+    } catch {
+      // No existing file/symlink.
+    }
+    symlinkSync(targetBin, binLink)
+    const pathEntries = (process.env.PATH || "").split(delimiter)
+    const pathMissing = !pathEntries.includes(binDir)
+    return { status: "installed", via: binLink, path: binLink, pathMissing }
+  } catch (err) {
+    return { status: "failed", error: (err as Error).message }
+  }
+}
+
+function mcpCommandSpec(
+  cliAvailable: boolean,
+): { command: string; args: string[]; shell: string; viaNpx: boolean } {
   const isTs = import.meta.url.endsWith(".ts")
+  if (cliAvailable) {
+    return { command: "bypane", args: ["mcp"], shell: "bypane mcp", viaNpx: false }
+  }
   if (!isTs) {
-    if (isBypaneOnPath() && !argv1.includes("/_npx/")) {
-      return { command: "bypane", args: ["mcp"], shell: "bypane mcp", viaNpx: false }
-    }
-    if (argv1.includes("/_npx/") || argv1.includes("/node_modules/") || !isBypaneOnPath()) {
-      return { command: "npx", args: ["-y", "bypane", "mcp"], shell: "npx -y bypane mcp", viaNpx: true }
-    }
+    return { command: "npx", args: ["-y", "bypane", "mcp"], shell: "npx -y bypane mcp", viaNpx: true }
   }
-  if (isTs || import.meta.url.endsWith(".js")) {
-    const cliPath = fileURLToPath(new URL(isTs ? "./cli.ts" : "./cli.js", import.meta.url))
-    return { command: "node", args: [cliPath, "mcp"], shell: `node ${cliPath} mcp`, viaNpx: false }
-  }
-  return { command: "bypane", args: ["mcp"], shell: "bypane mcp", viaNpx: false }
+  const cliPath = fileURLToPath(new URL("./cli.ts", import.meta.url))
+  return { command: "node", args: [cliPath, "mcp"], shell: `node ${cliPath} mcp`, viaNpx: false }
 }
 
 export interface SetupOptions {
   yes?: boolean
+  skipInstall?: boolean
   overrideHome?: string
+  installCli?: () => CliInstallResult
   onLaunchDemo?: () => Promise<void>
 }
 
@@ -159,9 +222,18 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   }
 
   const spin = process.stdout.isTTY
-    ? spinner({ theme: bypaneTheme, message: "Saving bypane configuration…" })
+    ? spinner({ theme: bypaneTheme, message: "Setting up bypane…" })
     : null
 
+  let installRes: CliInstallResult = { status: "skipped" }
+  if (!options.skipInstall) {
+    spin?.update("Installing bypane command on PATH…")
+    installRes = options.installCli
+      ? options.installCli()
+      : installBypanePermanently(options.overrideHome)
+  }
+
+  spin?.update("Saving bypane configuration…")
   const savedConfigPath = saveConfig(nextConfig, options.overrideHome)
   const installedPaths: { path: string; status: string }[] = []
 
@@ -175,6 +247,22 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   spin?.stop("bypane configured")
 
   process.stdout.write("\n")
+  if (installRes.status === "installed") {
+    process.stdout.write(
+      `  ${styled(ANSI.green, "✓")} CLI installed permanently (${installRes.via})\n`,
+    )
+    if (installRes.pathMissing) {
+      process.stdout.write(
+        `    ${styled(ANSI.amber, "Note: add ~/.local/bin to your PATH to run `bypane` directly.")}\n`,
+      )
+    }
+  } else if (installRes.status === "already_installed") {
+    process.stdout.write(`  ${styled(ANSI.green, "✓")} CLI ready on PATH (\`bypane\`)\n`)
+  } else if (installRes.status === "failed") {
+    process.stdout.write(
+      `  ${styled(ANSI.amber, "!")} Could not install \`bypane\` globally (${installRes.error ?? "offline"}) — falling back to \`npx -y bypane\`\n`,
+    )
+  }
   process.stdout.write(
     `  ${styled(ANSI.green, "✓")} Config saved: ${savedConfigPath}\n`,
   )
@@ -195,7 +283,11 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   }
 
   if (showMcpSnippet) {
-    const mcp = mcpCommandSpec()
+    const cliAvailable =
+      installRes.status === "installed" ||
+      installRes.status === "already_installed" ||
+      isBypaneOnPath()
+    const mcp = mcpCommandSpec(cliAvailable)
     process.stdout.write("\n")
     process.stdout.write(`${styled(ANSI.bold, "Optional MCP registration:")}\n`)
     process.stdout.write(`  ${styled(ANSI.dim, "# Claude Code")}\n`)
@@ -204,11 +296,6 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
     process.stdout.write(
       `  ${JSON.stringify({ mcpServers: { bypane: { command: mcp.command, args: mcp.args } } })}\n`,
     )
-    if (mcp.viaNpx) {
-      process.stdout.write(
-        `  ${styled(ANSI.dim, "Tip: run `npm i -g bypane` anytime to put `bypane` directly on PATH.")}\n`,
-      )
-    }
   }
 
   if (!options.yes && process.stdin.isTTY && canAutoDock() && options.onLaunchDemo) {
