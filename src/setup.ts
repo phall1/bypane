@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { confirm, multiselect, select, spinner } from "tui/prompt"
 import { type BypaneConfig, loadConfig, saveConfig, type SplitDirection } from "./config.ts"
@@ -23,29 +24,34 @@ function styled(code: string, text: string): string {
   return process.stdout.isTTY ? `${code}${text}${ANSI.reset}` : text
 }
 
-function mcpCommandSpec(): { command: string; args: string[]; shell: string } {
+function isBypaneOnPath(): boolean {
+  try {
+    execFileSync(process.platform === "win32" ? "where" : "which", ["bypane"], {
+      stdio: "ignore",
+      timeout: 1500,
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function mcpCommandSpec(): { command: string; args: string[]; shell: string; viaNpx: boolean } {
   const argv1 = process.argv[1] ?? ""
   const isTs = import.meta.url.endsWith(".ts")
-  if (!isTs && (argv1.endsWith("/bypane") || argv1 === "bypane" || argv1.includes("/node_modules/"))) {
-    return {
-      command: "bypane",
-      args: ["mcp"],
-      shell: "bypane mcp",
+  if (!isTs) {
+    if (isBypaneOnPath() && !argv1.includes("/_npx/")) {
+      return { command: "bypane", args: ["mcp"], shell: "bypane mcp", viaNpx: false }
+    }
+    if (argv1.includes("/_npx/") || argv1.includes("/node_modules/") || !isBypaneOnPath()) {
+      return { command: "npx", args: ["-y", "bypane", "mcp"], shell: "npx -y bypane mcp", viaNpx: true }
     }
   }
   if (isTs || import.meta.url.endsWith(".js")) {
     const cliPath = fileURLToPath(new URL(isTs ? "./cli.ts" : "./cli.js", import.meta.url))
-    return {
-      command: "node",
-      args: [cliPath, "mcp"],
-      shell: `node ${cliPath} mcp`,
-    }
+    return { command: "node", args: [cliPath, "mcp"], shell: `node ${cliPath} mcp`, viaNpx: false }
   }
-  return {
-    command: "bypane",
-    args: ["mcp"],
-    shell: "bypane mcp",
-  }
+  return { command: "bypane", args: ["mcp"], shell: "bypane mcp", viaNpx: false }
 }
 
 export interface SetupOptions {
@@ -198,6 +204,11 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
     process.stdout.write(
       `  ${JSON.stringify({ mcpServers: { bypane: { command: mcp.command, args: mcp.args } } })}\n`,
     )
+    if (mcp.viaNpx) {
+      process.stdout.write(
+        `  ${styled(ANSI.dim, "Tip: run `npm i -g bypane` anytime to put `bypane` directly on PATH.")}\n`,
+      )
+    }
   }
 
   if (!options.yes && process.stdin.isTTY && canAutoDock() && options.onLaunchDemo) {

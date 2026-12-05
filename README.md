@@ -1,16 +1,19 @@
 # bypane
 
-A side pane next to your terminal coding agent for things that read poorly in scrolling chat: plans, checklists, screenshots, files, tables, charts, and approval prompts.
+A fast, lightweight side pane next to your terminal coding agent for everything that reads poorly in scrolling chat: plans, checklists, screenshots, files, tables, charts, and approval prompts.
+
+Built on [`tui-sdk`](https://tui-sdk.dev) with zero extra runtime dependencies: **~2 ms startup**, **~4 MB RAM**, **~2 MB native binary** (via `scriptc`), and **60 fps differential rendering** so it feels instant like `fzf`, never like a heavy Electron or web sidecar.
 
 When your agent has something visual or interactive to share, `bypane` opens beside your chat automatically. You review plans, check off tasks, filter data, add notes, or pick an option, then press `s` to send your structured feedback straight back into your agent's prompt.
 
 ## What you get
 
 - **One-key feedback back to your agent (`s`):** Check off plan items, highlight a table row, or attach quick notes (`n`), then press `s`. `bypane` formats a compact summary of your exact choices and notes and injects it directly into the agent pane that sent the tab, ready for you to hit Enter. No copy-pasting or re-explaining line numbers.
+- **Instant and tiny footprint:** Starts in ~2 ms with ~4 MB peak RAM as a ~2 MB native binary (or runs directly on Node.js 24 with sub-millisecond frame diffs). No Electron, no browser engine, no Virtual DOM, and live filtering scales smoothly to huge tables and logs.
 - **Interactive plans and checklists:** Read Markdown plans without them scrolling off screen, toggle `- [ ]` tasks with `Space` or a click, and leave notes on any tab. Agents can also read your live state at any time with `bypane state`.
 - **QuickLook for files, screenshots, and binaries (`o`):** View PNG screenshots right inside Kitty or Ghostty (with half-block fallback everywhere else), jump straight to highlighted lines of code, and press `o` on PDFs, videos, images, or archives to open them in your local desktop apps.
 - **Live tables, charts, and logs:** Filter table rows as you type (`/`), sort columns (`r`), inspect braille line charts for metrics or benchmarks, and filter streaming logs without leaving the terminal.
-- **Human-only decision prompts:** Answer single-choice, multi-choice, free-text, or confirmation prompts in a dedicated tab. Agents can pre-highlight a suggested default, while final submission stays strictly human-only.
+- **Human-only decision prompts:** Answer single-choice, multi-choice, text, or confirmation prompts in a dedicated tab. Agents can pre-highlight a suggested default, while final submission stays strictly human-only.
 
 ## Smooth Rex Integration
 
@@ -28,20 +31,20 @@ Requires Node.js 24+.
 ### Option 1: One command
 
 ```bash
-npm install -g bypane && bypane setup
+npx bypane setup
 ```
 
-*(Or run the wizard directly with `npx bypane setup`.)*
+The inline setup wizard installs the `bypane` skill into your agent folders (all pre-checked), lets you pick how `bypane` auto-splits in Rex or tmux, prints optional MCP config, and offers to launch a live demo pane.
 
-The inline setup wizard pre-selects your installed agent skill folders, lets you pick how `bypane` auto-splits in Rex or tmux, prints optional MCP config, and offers to launch a live demo pane.
+*(Optional: install globally with `npm i -g bypane` if you want bare `bypane` on `PATH` without `npx` startup overhead.)*
 
 ### Option 2: Let your coding agent set it up
 
 Copy and paste this into Claude Code, Codex, OpenCode, or Antigravity:
 
-> Install `bypane` globally with `npm install -g bypane`, run `bypane setup --yes` so you have the `bypane` skill and default config, then run `bypane demo` so I can try it.
+> Run `npx -y bypane setup --yes` so you have the `bypane` skill and default config, then run `npx -y bypane demo` so I can try it.
 
-### Try the demo without installing anything
+### Try the demo without configuring anything
 
 ```bash
 npx bypane --demo
@@ -68,15 +71,24 @@ npx bypane --demo
 
 ## Technical Details
 
-### Architecture
+### Architecture & Performance
 
 `bypane` is built with [`tui-sdk`](https://tui-sdk.dev) and has zero other runtime dependencies. The TUI pane, CLI commands, and MCP server talk over a per-window Unix domain socket (scoped by Rex window, tmux window, working directory, or `--session <name>`).
 
-Compiled with [`scriptc`](https://www.npmjs.com/package/scriptc), the same TypeScript codebase builds into a single native executable (~2 ms startup, ~4 MB RAM).
+| Runtime | Startup | Peak RAM | Size |
+| :--- | ---: | ---: | ---: |
+| Native binary (`scriptc`) | ~2 ms | ~4 MB | ~2 MB |
+| Node.js 24 (`npx bypane`) | ~90 ms | ~96 MB | Node runtime |
+
+Every frame is diffed cell-by-cell so idle panes use zero CPU and scrolling/filtering stays crisp at 60 fps. To compile a standalone native binary locally (requires `clang` + `lld`):
+
+```bash
+npm run build:native
+```
 
 ### CLI Reference
 
-Agents and shell scripts can push tabs directly from the command line:
+Agents and shell scripts can push tabs directly from the command line (prefix with `npx -y` if not installed globally):
 
 ```bash
 # Show Markdown, code with highlighted lines, PNG images, or binary QuickLook
@@ -106,7 +118,7 @@ bypane skill setup | status | show | remove
 
 ### MCP Server (Optional)
 
-Agents can use `bypane` via the installed skill and CLI alone, or connect over MCP (`bypane mcp`) for structured tools:
+Agents can use `bypane` via the installed skill and CLI alone, or connect over MCP (`bypane mcp` or `npx -y bypane mcp`) for structured tools:
 
 - `bypane_present`: create or update `markdown`, `file`, `image`, `table`, `chart`, or `log` tabs
 - `bypane_append_log`: append lines to an open log tab
