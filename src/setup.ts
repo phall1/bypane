@@ -128,9 +128,11 @@ export interface SetupOptions {
   overrideHome?: string
   installCli?: () => CliInstallResult
   onLaunchDemo?: () => Promise<void>
+  writeOut?: (text: string) => void
 }
 
 export async function runSetupWizard(options: SetupOptions = {}): Promise<void> {
+  const out = options.writeOut ?? ((s: string) => process.stdout.write(s))
   const existingConfig = loadConfig(options.overrideHome)
   const targets = discoverSkillTargets(options.overrideHome)
   const rex = detectRexIdentity()
@@ -145,9 +147,9 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   const detectedHarnesses = targets.filter((t) => t.detected && t.id !== "project").map((t) => t.id)
   if (detectedHarnesses.length > 0) envParts.push(`skill dirs: ${detectedHarnesses.join(", ")}`)
 
-  process.stdout.write("\n")
-  process.stdout.write(`${styled(ANSI.accent + ANSI.bold, "◈ bypane setup")}\n`)
-  process.stdout.write(`${styled(ANSI.dim, `  Detected: ${envParts.join(" · ")}`)}\n\n`)
+  out("\n")
+  out(`${styled(ANSI.accent + ANSI.bold, "◈ bypane setup")}\n`)
+  out(`${styled(ANSI.dim, `  Detected: ${envParts.join(" · ")}`)}\n\n`)
 
   let chosenSkillIds: string[]
   let layoutChoice: string
@@ -253,40 +255,32 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
 
   spin?.stop("bypane configured")
 
-  process.stdout.write("\n")
+  out("\n")
   if (installRes.status === "installed") {
-    process.stdout.write(
-      `  ${styled(ANSI.green, "✓")} CLI installed permanently (${installRes.via})\n`,
-    )
+    out(`  ${styled(ANSI.green, "✓")} CLI installed permanently (${installRes.via})\n`)
     if (installRes.pathMissing) {
-      process.stdout.write(
+      out(
         `    ${styled(ANSI.amber, "Note: add ~/.local/bin to your PATH to run `bypane` directly.")}\n`,
       )
     }
   } else if (installRes.status === "already_installed") {
-    process.stdout.write(`  ${styled(ANSI.green, "✓")} CLI ready on PATH (\`bypane\`)\n`)
+    out(`  ${styled(ANSI.green, "✓")} CLI ready on PATH (\`bypane\`)\n`)
   } else if (installRes.status === "failed") {
-    process.stdout.write(
+    out(
       `  ${styled(ANSI.amber, "!")} Could not install \`bypane\` globally (${installRes.error ?? "offline"}) — falling back to \`npx -y ${NPM_PACKAGE}\`\n`,
     )
   }
-  process.stdout.write(
-    `  ${styled(ANSI.green, "✓")} Config saved: ${savedConfigPath}\n`,
-  )
-  process.stdout.write(
+  out(`  ${styled(ANSI.green, "✓")} Config saved: ${savedConfigPath}\n`)
+  out(
     `    ${styled(ANSI.dim, nextConfig.autoDock ? `auto-dock: ${nextConfig.splitDirection} (${nextConfig.splitRatio}%)` : "auto-dock: manual")}\n`,
   )
 
   if (installedPaths.length > 0) {
     for (const item of installedPaths) {
-      process.stdout.write(
-        `  ${styled(ANSI.green, "✓")} Skill ${item.status}: ${item.path}\n`,
-      )
+      out(`  ${styled(ANSI.green, "✓")} Skill ${item.status}: ${item.path}\n`)
     }
   } else {
-    process.stdout.write(
-      `  ${styled(ANSI.dim, "·")} No skill files installed (run \`bypane skill setup\` anytime)\n`,
-    )
+    out(`  ${styled(ANSI.dim, "·")} No skill files installed (run \`bypane skill setup\` anytime)\n`)
   }
 
   if (showMcpSnippet) {
@@ -295,18 +289,18 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
       installRes.status === "already_installed" ||
       isBypaneOnPath()
     const mcp = mcpCommandSpec(cliAvailable)
-    process.stdout.write("\n")
-    process.stdout.write(`${styled(ANSI.bold, "Optional MCP registration:")}\n`)
-    process.stdout.write(`  ${styled(ANSI.dim, "# Claude Code")}\n`)
-    process.stdout.write(`  claude mcp add bypane -- ${mcp.shell}\n`)
-    process.stdout.write(`  ${styled(ANSI.dim, "# Generic JSON (Codex / OpenCode / Antigravity / Cursor)")}\n`)
-    process.stdout.write(
+    out("\n")
+    out(`${styled(ANSI.bold, "Optional MCP registration:")}\n`)
+    out(`  ${styled(ANSI.dim, "# Claude Code")}\n`)
+    out(`  claude mcp add bypane -- ${mcp.shell}\n`)
+    out(`  ${styled(ANSI.dim, "# Generic JSON (Codex / OpenCode / Antigravity / Cursor)")}\n`)
+    out(
       `  ${JSON.stringify({ mcpServers: { bypane: { command: mcp.command, args: mcp.args } } })}\n`,
     )
   }
 
   if (!options.yes && process.stdin.isTTY && canAutoDock() && options.onLaunchDemo) {
-    process.stdout.write("\n")
+    out("\n")
     const tryDemo = await confirm({
       theme: bypaneTheme,
       message: "Open a live demo pane right now to test it?",
@@ -318,8 +312,8 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   if (launchDemo && options.onLaunchDemo) {
     await options.onLaunchDemo()
   } else {
-    process.stdout.write("\n")
-    process.stdout.write(
+    out("\n")
+    out(
       `${styled(ANSI.dim, "Next: run `bypane --demo` (or `bypane demo` inside Rex/tmux) to see all surfaces live.")}\n`,
     )
   }

@@ -356,15 +356,20 @@ test("Skill repo file matches embedded SKILL.md, installs/removes safely, and se
   try {
     // Non-interactive setup wizard invokes permanent CLI install automatically, writes config + skill
     let installCalled = 0
+    let setupOut = ""
     await runSetupWizard({
       yes: true,
       overrideHome: fakeHome,
+      writeOut: (s) => {
+        setupOut += s
+      },
       installCli: () => {
         installCalled++
         return { status: "installed", via: "npm install -g @bypane/cli" }
       },
     })
     assert.equal(installCalled, 1)
+    assert.ok(setupOut.includes("bypane mcp"))
     const cfg = loadConfig(fakeHome)
     assert.equal(cfg.autoDock, true)
     assert.equal(cfg.splitDirection, "right")
