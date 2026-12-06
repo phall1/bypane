@@ -7,10 +7,10 @@
  * Press Ctrl+C in the left pane to close both panes cleanly.
  */
 import { execFileSync } from "node:child_process"
-import { loadDemoSurfaces } from "../dist/demo.js"
-import { sendIpc } from "../dist/ipc.js"
-import { detectCallerOrigin, detectRexIdentity, resolveSessionKey } from "../dist/multiplexer.js"
-import { WorkspaceStore } from "../dist/state.js"
+import { loadDemoSurfaces } from "../src/demo.ts"
+import { sendIpc } from "../src/ipc.ts"
+import { detectCallerOrigin, detectRexIdentity, resolveSessionKey } from "../src/multiplexer.ts"
+import { WorkspaceStore } from "../src/state.ts"
 
 const A = {
   reset: "\x1b[0m",

@@ -1,7 +1,8 @@
-import { deflateSync } from "node:zlib"
 import { writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { deflateSync } from "node:zlib"
 import type { WorkspaceStore } from "./state.ts"
 
 /** Generates a crisp synthetic PNG gradient + geometric card so the demo works anywhere offline. */
@@ -81,94 +82,88 @@ export function createDemoPng(width = 160, height = 96): Uint8Array {
   return out
 }
 
-export function loadDemoSurfaces(store: WorkspaceStore): void {
-  const demoPngPath = join(tmpdir(), `bypane-demo-${process.getuid?.() ?? 0}.png`)
-  try {
-    writeFileSync(demoPngPath, createDemoPng())
-  } catch {
-    // Ignore if tmp write fails; image card will display fallback error gracefully.
+const DEMO_CODE_SNIPPET = `export interface CanaryPolicy {
+  replicas: number
+  canaryPct: number
+  region: "us-east" | "eu-west" | "global"
+  autoRollback: boolean
+}
+
+export interface RolloutGuard {
+  maxErrorRatePct: number
+  maxP99LatencyMs: number
+  minBakeSeconds: number
+}
+
+export function shouldHaltCanary(
+  policy: CanaryPolicy,
+  guard: RolloutGuard,
+  metrics: { errorRatePct: number; p99Ms: number },
+): { halt: boolean; reason?: string } {
+  if (!policy.autoRollback) return { halt: false }
+  if (metrics.errorRatePct > guard.maxErrorRatePct) {
+    return {
+      halt: true,
+      reason: \`5xx \${metrics.errorRatePct}% > \${guard.maxErrorRatePct}%\`,
+    }
   }
+  if (metrics.p99Ms > guard.maxP99LatencyMs) {
+    return {
+      halt: true,
+      reason: \`p99 \${metrics.p99Ms}ms > \${guard.maxP99LatencyMs}ms\`,
+    }
+  }
+  return { halt: false }
+}
+`
+
+export function loadDemoSurfaces(store: WorkspaceStore): void {
+  const demoCodePath = join(tmpdir(), `bypane-demo-rollout-${process.getuid?.() ?? 0}.ts`)
+  try {
+    writeFileSync(demoCodePath, DEMO_CODE_SNIPPET, "utf8")
+  } catch {
+    // Ignore if tmp write fails; inline content still renders cleanly.
+  }
+
+  const springAppPath = fileURLToPath(new URL("../examples/spring-studio.ts", import.meta.url))
 
   store.present({
     id: "demo-plan",
     kind: "markdown",
-    title: "Release Plan",
+    title: "Plan",
     focus: true,
     origin: { mux: "standalone", label: "demo-agent" },
     content: [
-      "# bypane v0.1 Release Checklist",
+      "# bypane v0.2 Release Checklist",
       "",
-      "Toggle tasks below with **Space** (or click) — agents read your checked state via `bypane_state`, or press **`s`** to push feedback straight back to your agent pane.",
+      "Drag-select any phrase to quote-comment with **`n`**, toggle tasks with **Space** (or click), or press **`s`** to push feedback straight back to your agent pane.",
       "",
-      "- [x] Per-session Unix socket IPC & Rex/tmux auto-dock",
-      "- [x] MCP stdio server (`bypane mcp`) with human-only `ask` gates",
-      "- [ ] Review latency benchmark table on tab `3`",
-      "- [ ] Confirm rollout target on tab `5`",
+      "- [x] Generative UIs (`bypane ui`) & custom `tui-sdk` apps (`bypane app`)",
+      "- [x] Drag-to-quote Markdown & code review with state-scoped notes",
+      "- [ ] Review `shouldHaltCanary` on tab `2` (`rollout.ts`)",
+      "- [ ] Tune canary rollout on tab `3` & spring physics on tab `4`",
+      "- [ ] Confirm rollout target on tab `7` (`Deploy`)",
       "",
-      "## Why a companion pane?",
+      "## Tabs in this demo",
       "",
-      "Chat stays conversational in your main pane while plans, QuickLook images/files, filterable tables, braille charts, and interactive approvals stay spatial and persistent here.",
+      "1. **Release Plan** — Markdown + interactive checklist",
+      "2. **rollout.ts** — Code review with line highlights & drag-to-quote",
+      "3. **Rollout Tuner** — Declarative generative UI (`bypane ui`)",
+      "4. **Spring Studio** — Custom 30 fps `tui-sdk` app (`bypane app`)",
+      "5. **Timeline** — Interactive Gantt waterfall (`bypane ui`)",
+      "6. **Benchmarks** — Live `/` filter & `r` sort table",
+      "7. **Deploy** — Human-only decision gate (`bypane ask`)",
     ].join("\n"),
   })
 
   store.present({
-    id: "demo-image",
-    kind: "image",
-    title: "preview.png",
-    path: demoPngPath,
-    caption: "Inline PNG rendered via Kitty/Ghostty graphics (half-block fallback elsewhere). Press 'o' to open on host.",
-    origin: { mux: "standalone", label: "demo-agent" },
-    focus: false,
-  })
-
-  store.present({
-    id: "demo-table",
-    kind: "table",
-    title: "Benchmarks",
-    origin: { mux: "standalone", label: "demo-agent" },
-    focus: false,
-    columns: [
-      { key: "runtime", label: "Runtime", width: 18 },
-      { key: "startup", label: "Startup", align: "right", width: 10 },
-      { key: "memory", label: "Peak RAM", align: "right", width: 10 },
-      { key: "binary", label: "Size", align: "right", width: 10 },
-      { key: "notes", label: "Notes" },
-    ],
-    rows: [
-      { id: "scriptc", runtime: "bypane (scriptc)", startup: "1.8 ms", memory: "3.9 MB", binary: "1.9 MB", notes: "Native binary, zero runtime" },
-      { id: "node24", runtime: "bypane (Node 24)", startup: "89 ms", memory: "96 MB", binary: "123 MB", notes: "Instant dev iteration" },
-      { id: "ink", runtime: "Ink / React TUI", startup: "240 ms", memory: "148 MB", binary: "160 MB", notes: "Virtual DOM overhead" },
-      { id: "electron", runtime: "Electron Sidecar", startup: "1450 ms", memory: "380 MB", binary: "210 MB", notes: "Heavy desktop shell" },
-    ],
-  })
-
-  store.present({
-    id: "demo-chart",
-    kind: "chart",
-    title: "Frame Timing",
-    unit: "ms",
-    caption: "Render + cell-diff latency per frame (braille dots)",
-    origin: { mux: "standalone", label: "demo-agent" },
-    focus: false,
-    series: [
-      { name: "p50", color: "#5fd787", values: [0.18, 0.16, 0.15, 0.17, 0.14, 0.13, 0.14, 0.13, 0.12, 0.13, 0.13, 0.12] },
-      { name: "p99", color: "#7aa2ff", values: [0.42, 0.39, 0.45, 0.36, 0.34, 0.31, 0.35, 0.29, 0.28, 0.30, 0.27, 0.26] },
-    ],
-  })
-
-  store.present({
-    id: "demo-ask",
-    kind: "ask",
-    title: "Deploy Target",
-    mode: "select",
-    prompt: "Which distribution channel should we publish first?",
-    context: "Agents can pre-highlight an option, but **`allow` blocks agents from submitting**. Only your keypress or click resolves this gate.",
-    options: [
-      { value: "npm", label: "npm + npx bypane (fastest JS onboarding)" },
-      { value: "brew", label: "Homebrew tap + prebuilt scriptc binaries (~2 ms)" },
-      { value: "both", label: "Both npm and GitHub Release native binaries" },
-    ],
-    defaultValue: "both",
+    id: "demo-code",
+    kind: "file",
+    title: "rollout.ts",
+    path: demoCodePath,
+    content: DEMO_CODE_SNIPPET,
+    highlightStart: 14,
+    highlightEnd: 33,
     origin: { mux: "standalone", label: "demo-agent" },
     focus: false,
   })
@@ -176,7 +171,7 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
   store.present({
     id: "demo-tuner",
     kind: "ui",
-    title: "Rollout Tuner",
+    title: "Tuner",
     origin: { mux: "standalone", label: "demo-agent" },
     focus: false,
     state: {
@@ -325,9 +320,18 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
   })
 
   store.present({
+    id: "demo-spring",
+    kind: "app",
+    title: "Spring",
+    path: springAppPath,
+    origin: { mux: "standalone", label: "demo-agent" },
+    focus: false,
+  })
+
+  store.present({
     id: "demo-timeline",
     kind: "ui",
-    title: "Release Timeline",
+    title: "Timeline",
     origin: { mux: "standalone", label: "demo-agent" },
     focus: false,
     state: {
@@ -437,6 +441,44 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
         },
       ],
     },
+  })
+
+  store.present({
+    id: "demo-table",
+    kind: "table",
+    title: "Bench",
+    origin: { mux: "standalone", label: "demo-agent" },
+    focus: false,
+    columns: [
+      { key: "runtime", label: "Runtime", width: 18 },
+      { key: "startup", label: "Startup", align: "right", width: 10 },
+      { key: "memory", label: "Peak RAM", align: "right", width: 10 },
+      { key: "binary", label: "Size", align: "right", width: 10 },
+      { key: "notes", label: "Notes" },
+    ],
+    rows: [
+      { id: "scriptc", runtime: "bypane (scriptc)", startup: "1.8 ms", memory: "3.9 MB", binary: "1.9 MB", notes: "Native binary, zero runtime" },
+      { id: "node24", runtime: "bypane (Node 24)", startup: "89 ms", memory: "96 MB", binary: "123 MB", notes: "Instant dev iteration" },
+      { id: "ink", runtime: "Ink / React TUI", startup: "240 ms", memory: "148 MB", binary: "160 MB", notes: "Virtual DOM overhead" },
+      { id: "electron", runtime: "Electron Sidecar", startup: "1450 ms", memory: "380 MB", binary: "210 MB", notes: "Heavy desktop shell" },
+    ],
+  })
+
+  store.present({
+    id: "demo-ask",
+    kind: "ask",
+    title: "Deploy",
+    mode: "select",
+    prompt: "Which distribution channel should we publish first?",
+    context: "Agents can pre-highlight an option, but **`allow` blocks agents from submitting**. Only your keypress or click resolves this gate.",
+    options: [
+      { value: "npm", label: "npm + npx bypane (fastest JS onboarding)" },
+      { value: "brew", label: "Homebrew tap + prebuilt scriptc binaries (~2 ms)" },
+      { value: "both", label: "Both npm and GitHub Release native binaries" },
+    ],
+    defaultValue: "both",
+    origin: { mux: "standalone", label: "demo-agent" },
+    focus: false,
   })
 
   store.focus("demo-plan")

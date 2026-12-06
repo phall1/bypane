@@ -322,7 +322,10 @@ test("Unix socket IPC and MCP tool bridge work end-to-end including blocking ask
     assert.ok(snapRes.text.includes("ANSWERED"))
 
     loadDemoSurfaces(store)
-    assert.ok(store.surfaces.length >= 5)
+    assert.ok(store.surfaces.length >= 7)
+    assert.equal(store.get("demo-code")?.kind, "file")
+    assert.equal(store.get("demo-spring")?.kind, "app")
+    assert.equal(store.get("demo-chart"), undefined)
   } finally {
     server.close()
   }
@@ -344,7 +347,7 @@ test("Tab underline snaps cleanly under active tab when pane is resized / zoomed
   const zoomed = app.screen()
   const tabRow = zoomed[1] ?? ""
   const ruleRow = zoomed[2] ?? ""
-  const tabStart = tabRow.indexOf("2:preview.png")
+  const tabStart = tabRow.indexOf("2:rollout.ts")
   const barStart = ruleRow.indexOf("━")
   assert.ok(tabStart > 0, `Expected full tab 2 label after zoom, got: ${tabRow}`)
   assert.ok(Math.abs(barStart - (tabStart - 1)) <= 1, `Expected underline near col ${tabStart - 1}, got ${barStart}`)

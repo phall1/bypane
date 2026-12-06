@@ -364,6 +364,18 @@ async function pushDemoToSession(
     let payload: PresentInput
     if (s.kind === "markdown") {
       payload = { id: s.id, kind: "markdown", title: s.title, content: s.content, origin, focus: s.id === "demo-plan" }
+    } else if (s.kind === "file") {
+      payload = {
+        id: s.id,
+        kind: "file",
+        title: s.title,
+        path: s.path,
+        content: s.content,
+        highlightStart: s.highlightStart,
+        highlightEnd: s.highlightEnd,
+        origin,
+        focus: false,
+      }
     } else if (s.kind === "image") {
       payload = { id: s.id, kind: "image", title: s.title, path: s.path, caption: s.caption, origin, focus: false }
     } else if (s.kind === "table") {
@@ -389,6 +401,18 @@ async function pushDemoToSession(
         kind: "ui",
         title: s.title,
         root: s.root,
+        state: s.state,
+        wait: s.submission.status === "pending",
+        origin,
+        focus: false,
+      }
+    } else if (s.kind === "app") {
+      payload = {
+        id: s.id,
+        kind: "app",
+        title: s.title,
+        path: s.entryPath,
+        code: s.code,
         state: s.state,
         wait: s.submission.status === "pending",
         origin,

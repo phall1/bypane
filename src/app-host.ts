@@ -1,5 +1,5 @@
 import { type ChildProcess, fork } from "node:child_process"
-import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
@@ -79,21 +79,32 @@ export class AppHostManager {
     }
   }
 
+  private writeTempModule(surface: AppSurface, source: string): { modulePath: string; tempFile: string } {
+    const dir = join(socketDir(), "apps")
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    try {
+      chmodSync(dir, 0o700)
+    } catch {
+      // Ignore on platforms where chmod fails.
+    }
+    const safeId = surface.id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48)
+    const tempFile = join(dir, `${safeId}-r${surface.revision}-${process.pid}.ts`)
+    writeFileSync(tempFile, source, { encoding: "utf8", mode: 0o600 })
+    return { modulePath: tempFile, tempFile }
+  }
+
   private resolveModulePath(surface: AppSurface): { modulePath: string; tempFile?: string } {
     if (surface.code !== undefined) {
-      const dir = join(socketDir(), "apps")
-      mkdirSync(dir, { recursive: true, mode: 0o700 })
-      try {
-        chmodSync(dir, 0o700)
-      } catch {
-        // Ignore on platforms where chmod fails.
-      }
-      const safeId = surface.id.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48)
-      const tempFile = join(dir, `${safeId}-r${surface.revision}-${process.pid}.ts`)
-      writeFileSync(tempFile, surface.code, { encoding: "utf8", mode: 0o600 })
-      return { modulePath: tempFile, tempFile }
+      return this.writeTempModule(surface, surface.code)
     }
     if (surface.entryPath) {
+      // Node 24 blocks built-in TS type-stripping for paths under `node_modules/`.
+      // Mirror such `.ts` modules into our scratch dir so global/npx installs run cleanly.
+      const isTs = surface.entryPath.endsWith(".ts") || surface.entryPath.endsWith(".mts")
+      if (isTs && /(?:^|[\\/])node_modules(?:[\\/]|$)/.test(surface.entryPath)) {
+        const source = readFileSync(surface.entryPath, "utf8")
+        return this.writeTempModule(surface, source)
+      }
       return { modulePath: surface.entryPath }
     }
     throw new Error("App surface requires either a module `path` or inline `code`.")

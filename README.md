@@ -113,7 +113,7 @@ Paste into Claude Code, Codex, OpenCode, or Antigravity:
 ### Try the demos immediately
 
 ```bash
-# Built-in workspace (plan checklist, image, table, chart, decision gate, Rollout Tuner, Release Timeline)
+# Built-in workspace (plan checklist, code review, Rollout Tuner, Spring Studio, Timeline, table, decision gate)
 npx @bypane/cli --demo
 
 # Custom tui-sdk app example (30 fps shader stage + braille spring curve + sliders)
