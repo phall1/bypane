@@ -1,27 +1,29 @@
 # bypane
 
-A fast, lightweight side pane next to your terminal coding agent for everything that reads poorly in scrolling chat: plans, checklists, screenshots, files, tables, charts, and approval prompts.
+Anything beyond the chat, right beside it.
 
-Built on [`tui-sdk`](https://tui-sdk.dev) with zero extra runtime dependencies: **~2 ms startup**, **~4 MB RAM**, **~2 MB native binary** (via `scriptc`), and **60 fps differential rendering** so it feels instant like `fzf`, never like a heavy Electron or web sidecar.
+`bypane` is a lightweight companion terminal pane next to your coding agent for visual and interactive work: Markdown plans with checklists, files and screenshots, filterable tables, braille charts, live logs, approval prompts, and generative terminal UIs built on [`tui-sdk`](https://tui-sdk.dev).
 
-When your agent has something visual or interactive to share, `bypane` opens beside your chat automatically. You review plans, check off tasks, filter data, add notes, or pick an option, then press `s` to send your structured feedback straight back into your agent's prompt.
+When an agent has something structured or interactive to share, `bypane` opens beside your chat automatically. You toggle tasks, tune sliders, inspect a timeline, add state-scoped notes (`n`), or submit a decision, and `bypane` injects the structured result straight back into the originating agent pane.
 
 ## What you get
 
-- **One-key feedback back to your agent (`s`):** Check off plan items, highlight a table row, or attach quick notes (`n`), then press `s`. `bypane` formats a compact summary of your exact choices and notes and injects it directly into the agent pane that sent the tab, ready for you to hit Enter. No copy-pasting or re-explaining line numbers.
-- **Instant and tiny footprint:** Starts in ~2 ms with ~4 MB peak RAM as a ~2 MB native binary (or runs directly on Node.js 24 with sub-millisecond frame diffs). No Electron, no browser engine, no Virtual DOM, and live filtering scales smoothly to huge tables and logs.
-- **Interactive plans and checklists:** Read Markdown plans without them scrolling off screen, toggle `- [ ]` tasks with `Space` or a click, and leave notes on any tab. Agents can also read your live state at any time with `bypane state`.
-- **QuickLook for files, screenshots, and binaries (`o`):** View PNG screenshots right inside Kitty or Ghostty (with half-block fallback everywhere else), jump straight to highlighted lines of code, and press `o` on PDFs, videos, images, or archives to open them in your local desktop apps.
-- **Live tables, charts, and logs:** Filter table rows as you type (`/`), sort columns (`r`), inspect braille line charts for metrics or benchmarks, and filter streaming logs without leaving the terminal.
-- **Human-only decision prompts:** Answer single-choice, multi-choice, text, or confirmation prompts in a dedicated tab. Agents can pre-highlight a suggested default, while final submission stays strictly human-only.
+- **State-scoped notes, inline quotes, and direct push-back (`n`, `s`):** Drag or double-click any fragment in Markdown or code to highlight it, then press `n` to attach a comment with the exact `Quote:` (and `:start-end` line range on files) straight into your agent pane. On interactive UIs, `n` → `Enter` tags the active state or stage, submit buttons push immediately, and `s` sends current state plus any unsent notes without duplicating earlier sends.
+- **Generative terminal UIs (`bypane ui`):** Agents can compose custom interfaces from declarative `tui-sdk` primitives: layout containers (`col`, `row`, `box`, `divider`), visual components (`text`, `badge`, `stat`, `markdown`, `meter`, `sparkline`, `chart`, `canvas`, `table`), and interactive controls (`slider`, `toggle`, `segmented`, `select`, `checkboxes`, `input`, `timeline` in `steps` or `gantt` mode, `button`). Values update live through safe `{{expr}}` formulas with zero `eval`.
+- **Custom `tui-sdk` apps (`bypane app`):** When declarative controls fall short, agents can run arbitrary TypeScript or JavaScript modules using the full `tui` SDK (`drawShader`, `createCanvas`, `createSpring`, custom widgets, mouse and drag handlers) alongside `bypane/primitives`. Each app runs in an isolated worker process, pauses animation timers when its tab is inactive, hot-reloads on code changes, accepts live state patches without restarting, and traps errors inside its own tab.
+- **Interactive plans and checklists:** Read Markdown plans without them scrolling off screen, toggle `- [ ]` tasks with `Space` or a click, and let agents inspect live edits via `bypane state`.
+- **QuickLook for files, screenshots, and binaries (`o`):** View PNG screenshots inline in Kitty or Ghostty (with truecolor half-block fallback everywhere else), inspect highlighted code ranges, and press `o` on PDFs, images, videos, or archives to open them in local desktop apps.
+- **Live tables, charts, and logs:** Filter rows or log lines as you type (`/`), sort columns (`r`), and inspect braille line charts inside the terminal.
+- **Human-only gates (`ask`, `ui --wait`, `app --wait`):** Agents can pre-highlight a default or render interactive controls, while final submission stays strictly human-only.
+- **Small footprint:** Built on `tui-sdk` with zero extra runtime dependencies: ~2 ms startup and ~4 MB peak RAM as a ~2 MB native binary (via `scriptc`), or direct execution on Node.js 24 with cell-diff rendering at 60 fps.
 
 ## Smooth Rex Integration
 
 `bypane` works in any terminal (and in tmux), and is tuned to feel native inside [Rex](https://superlogical.com/rex):
 
-- **Zero-setup auto-docking:** The first time an agent pushes a plan, image, table, or prompt, `bypane` automatically splits a companion pane beside your chat (`rex split --focus=false`) without stealing your cursor.
+- **Zero-setup auto-docking:** The first time an agent pushes a surface, `bypane` splits a companion pane beside your chat (`rex split --focus=false`) without stealing focus.
 - **One-key remote file open (`o`):** Working on a remote Linux devbox over Rex? Pressing `o` on a PDF, screenshot, or video runs `rex open`, transferring and opening it directly in your Mac's native app.
-- **Direct push-back (`s`) and origin jump (`g`):** Each tab remembers which Rex block pushed it. Press `s` to send your feedback straight into that pane (`rex send`), or `g` to jump focus back to it (`rex focus`) when juggling multiple agents.
+- **Direct push-back (`n`, `s`) and origin jump (`g`):** Each tab remembers which Rex block pushed it. Notes, submit actions, and `s` summaries inject directly into that pane (`rex send`), and `g` jumps focus back to it (`rex focus`) when juggling multiple agents.
 - **Automatic per-window isolation:** Each Rex window gets its own `bypane` workspace automatically, so separate projects stay separate.
 
 ## Quick Start
@@ -42,27 +44,33 @@ Copy and paste this into Claude Code, Codex, OpenCode, or Antigravity:
 
 > Run `npx -y @bypane/cli setup --yes` so `bypane` and its agent skill are installed and configured, then run `bypane demo` so I can try it.
 
-### Try the demo without configuring anything
+### Try the demos without configuring anything
 
 ```bash
+# Built-in workspace (plans, image, table, chart, decision gate, Rollout Tuner, Release Timeline)
 npx @bypane/cli --demo
+
+# Custom tui-sdk app example (live 30 fps shader stage + braille spring curve + sliders)
+bypane app examples/spring-studio.ts --id spring --title "Spring Studio"
 ```
 
 ## Keyboard Shortcuts
 
 | Key | Action |
 | :--- | :--- |
-| `s` or `Ctrl+S` | Push your checklist, notes, or selected row straight into the agent pane |
+| `n` or `Ctrl+E` | Add a state- or quote-scoped note (`Enter` saves and sends immediately to the agent pane) |
+| `Drag` / `Double-click` | Highlight a text fragment in Markdown or code (`n` comment, `y` copy, `Esc` clear) |
+| `s` or `Ctrl+S` | Push current state and any unsent notes straight into the agent pane |
 | `o` or `Ctrl+O` | Open the current file or image on your local machine (`rex open` / `open`) |
-| `n` or `Ctrl+E` | Add a note for the agent on the current tab |
 | `g` | Jump focus back to the Rex or tmux pane that pushed the current tab |
 | `1–9` / `[` `]` | Switch tabs (or click with mouse) |
-| `Tab` | Move focus between document, checklist, filter, and tabs |
-| `Space` / `Enter` | Toggle checklist items or submit a decision prompt |
+| `Tab` / `Shift+Tab` | Cycle focus across controls, checklists, filters, custom app widgets, and tabs |
+| `←` `→` / `↑` `↓` | Adjust sliders and segmented controls, step timeline stages, or scroll |
+| `Space` / `Enter` | Toggle checkboxes/switches, press buttons, or submit a decision prompt |
 | `/` or `Ctrl+F` | Filter table rows or log lines |
 | `r` | Cycle column sort (tables) |
-| `y` | Copy the selected row, file path, or feedback summary to clipboard |
-| `w` or `Ctrl+W` | Close the current tab |
+| `y` | Copy the selected row, file path, or full scoped summary to clipboard |
+| `w` or `Ctrl+W` | Close the current tab (and stop any attached app worker) |
 | `?` | Show or hide shortcuts |
 
 ---
@@ -71,18 +79,56 @@ npx @bypane/cli --demo
 
 ### Architecture & Performance
 
-`bypane` is built with [`tui-sdk`](https://tui-sdk.dev) and has zero other runtime dependencies. The TUI pane, CLI commands, and MCP server talk over a per-window Unix domain socket (scoped by Rex window, tmux window, working directory, or `--session <name>`).
+`bypane` is built with [`tui-sdk`](https://tui-sdk.dev) and has zero other runtime dependencies. The TUI pane, CLI commands, and MCP server communicate over a per-window Unix domain socket (scoped by Rex window, tmux window, working directory, or `--session <name>`).
+
+Custom apps (`bypane app`) run in isolated Node 24 child processes with native TypeScript support and a module hook that resolves `"tui"`, `"tui/*"`, and `"bypane/primitives"` from any file path or inline code string. Workers stream binary `Cells` buffers and incremental style tables over Node IPC, pause animation timers when their tab is inactive, and translate host keyboard, focus, and SGR mouse events into app-local coordinates.
 
 | Runtime | Startup | Peak RAM | Size |
 | :--- | ---: | ---: | ---: |
 | Native binary (`scriptc`) | ~2 ms | ~4 MB | ~2 MB |
 | Node.js 24 (`npx @bypane/cli`) | ~90 ms | ~96 MB | Node runtime |
 
-Every frame is diffed cell-by-cell so idle panes use zero CPU and scrolling/filtering stays crisp at 60 fps. To compile a standalone native binary locally (requires `clang` + `lld`):
+Every frame is diffed cell-by-cell so idle panes use zero CPU and scrolling, filtering, and animations stay responsive up to 60 fps. To compile a standalone native binary locally (requires `clang` + `lld`):
 
 ```bash
 npm run build:native
 ```
+
+### Authoring a Custom App (`bypane app`)
+
+Export a default factory receiving `ctx` (or named `view` / `keys` exports):
+
+```ts
+import { drawShader, rgb, split } from "tui"
+import { Slider } from "bypane/primitives"
+
+export default function (ctx) {
+  let gain = Number(ctx.state.gain ?? 50)
+  return {
+    fps: 30,
+    hints: ["←/→ tune", "Enter apply"],
+    summary: () => `gain=${gain}%`,
+    view(frame) {
+      const [stage, controls] = split(frame.rect, "rows", [-1, 4], 1)
+      drawShader(frame, stage, (x, y, t) => rgb(0.1, gain / 120, 0.4 + 0.2 * Math.sin(x * 0.1 - t)))
+      Slider.Root(
+        frame,
+        { id: "gain", label: "Gain", min: 0, max: 100, step: 5, unit: "%", value: gain, onValueChange: (v) => { gain = v; ctx.setState({ gain }) } },
+        (r) => Slider.Track(r, controls),
+      )
+    },
+    keys(key) {
+      if (key.name === "enter") {
+        ctx.submit("apply", { gain })
+        return true
+      }
+      return false
+    },
+  }
+}
+```
+
+See [`examples/spring-studio.ts`](examples/spring-studio.ts) for a complete example combining `drawShader`, `createCanvas("braille")`, `Slider`, `Button`, live `ctx.onState(...)` updates, and mouse interaction.
 
 ### CLI Reference
 
@@ -107,7 +153,14 @@ tail -n 200 app.log | bypane log --title "App Log"
 # Present a human-only decision prompt (blocks until submitted)
 bypane ask --title "Deploy" --prompt "Choose rollout" --option canary --option prod
 
-# Read current tab state (checked items, notes, selected row, ask answers)
+# Compose a declarative generative UI (sliders, timelines, reactive stats/charts)
+cat tuner.json | bypane ui --id tuner --title "Rollout Tuner" --wait
+
+# Run a custom tui-sdk TypeScript app (or stream live state without restarting)
+bypane app examples/spring-studio.ts --id spring --title "Spring Studio"
+bypane app --id spring --state '{"stiffness":420,"damping":14}'
+
+# Read current tab state (checked items, notes, selected row, UI/app state)
 bypane state
 
 # Manage installed agent skill files
@@ -118,7 +171,9 @@ bypane skill setup | status | show | remove
 
 Agents can use `bypane` via the installed skill and CLI alone, or connect over MCP (`bypane mcp` or `npx -y @bypane/cli mcp`) for structured tools:
 
-- `bypane_present`: create or update `markdown`, `file`, `image`, `table`, `chart`, or `log` tabs
+- `bypane_present`: create or update `markdown`, `file`, `image`, `table`, `chart`, `log`, `ui`, or `app` tabs
+- `bypane_ui`: compose a declarative generative UI tree with `{{expr}}` formulas and optional `wait: true` human submission
+- `bypane_app`: run arbitrary TypeScript/JavaScript `tui` SDK code (`path` or inline `code`) in an isolated worker, stream live `state` patches, or block with `wait: true`
 - `bypane_append_log`: append lines to an open log tab
 - `bypane_ask`: show a human-gated `select`, `multiselect`, `text`, or `confirm` prompt
 - `bypane_list`, `bypane_state`, `bypane_close`: inspect open tabs, read user edits, or close tabs

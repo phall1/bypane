@@ -242,10 +242,12 @@ export function sendToOriginPane(
 ): { ok: boolean; via: string; error?: string } {
   const mux = origin?.mux
   const paneId = origin?.paneId
+  // End with a blank line so consecutive push-backs never glue onto the previous line in chat composers.
+  const payload = text.endsWith("\n") ? text : `${text}\n\n`
 
   if (mux === "rex" && paneId) {
     try {
-      execFileSync("rex", ["send", "-b", paneId, text], {
+      execFileSync("rex", ["send", "-b", paneId, payload], {
         encoding: "utf8",
         timeout: 3000,
         stdio: ["ignore", "pipe", "pipe"],
@@ -258,7 +260,7 @@ export function sendToOriginPane(
 
   if (mux === "tmux" && paneId) {
     try {
-      execFileSync("tmux", ["send-keys", "-t", paneId, "-l", text], {
+      execFileSync("tmux", ["send-keys", "-t", paneId, "-l", payload], {
         encoding: "utf8",
         timeout: 3000,
         stdio: ["ignore", "pipe", "pipe"],

@@ -2,6 +2,7 @@ import { readFileSync, statSync } from "node:fs"
 import { basename, extname, resolve } from "node:path"
 import { decodePng, isPngBuffer } from "./png.ts"
 import type {
+  AppSurface,
   AskAnswer,
   AskOption,
   AskSurface,
@@ -11,6 +12,7 @@ import type {
   ImageSurface,
   LogSurface,
   MarkdownSurface,
+  PresentAppInput,
   PresentAskInput,
   PresentChartInput,
   PresentFileInput,
@@ -19,11 +21,17 @@ import type {
   PresentLogInput,
   PresentMarkdownInput,
   PresentTableInput,
+  PresentUiInput,
   Surface,
+  SurfaceNote,
   SurfaceSummary,
   TableColumnDef,
   TableSurface,
+  UiNode,
+  UiSubmission,
+  UiSurface,
 } from "./types.ts"
+import { collectUiDefaults } from "./ui-surface.ts"
 
 const CHECKLIST_RE = /^(\s*[-*+]\s+\[)([ xX])(\]\s+)(.*)$/
 
@@ -150,6 +158,11 @@ interface AskWaiter {
   timer?: ReturnType<typeof setTimeout>
 }
 
+interface UiWaiter {
+  resolve: (submission: UiSubmission) => void
+  timer?: ReturnType<typeof setTimeout>
+}
+
 export class WorkspaceStore {
   readonly session: string
   surfaces: Surface[] = []
@@ -158,6 +171,8 @@ export class WorkspaceStore {
   private idCounter = 1
   private listeners = new Set<() => void>()
   private askWaiters = new Map<string, AskWaiter[]>()
+  private uiWaiters = new Map<string, UiWaiter[]>()
+  private appWaiters = new Map<string, UiWaiter[]>()
 
   constructor(session: string) {
     this.session = session
@@ -222,6 +237,12 @@ export class WorkspaceStore {
     if (removed && removed.kind === "ask" && removed.answer.status === "pending") {
       this.resolveAskWaiters(removed.id, { status: "cancelled", submittedAt: Date.now() })
     }
+    if (removed && removed.kind === "ui" && removed.submission.status === "pending") {
+      this.resolveUiWaiters(removed.id, { status: "cancelled", submittedAt: Date.now() })
+    }
+    if (removed && removed.kind === "app" && removed.submission.status === "pending") {
+      this.resolveAppWaiters(removed.id, { status: "cancelled", submittedAt: Date.now() })
+    }
     if (this.activeId === targetId) {
       const next = this.surfaces[Math.min(idx, this.surfaces.length - 1)]
       this.activeId = next ? next.id : ""
@@ -231,19 +252,23 @@ export class WorkspaceStore {
     return true
   }
 
-  addNote(surfaceId: string, noteText: string): boolean {
+  addNote(surfaceId: string, noteText: string): SurfaceNote | null {
     const trimmed = noteText.trim()
-    if (!trimmed) return false
+    if (!trimmed) return null
     const s = this.get(surfaceId)
-    if (!s) return false
-    s.notes.push({
-      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    if (!s) return null
+    const now = Date.now()
+    const context = captureNoteContext(s)
+    const note: SurfaceNote = {
+      id: `note-${now}-${Math.random().toString(36).slice(2, 6)}`,
       text: trimmed,
-      createdAt: Date.now(),
-    })
-    s.updatedAt = Date.now()
+      ...(context ? { context } : {}),
+      createdAt: now,
+    }
+    s.notes.push(note)
+    s.updatedAt = now
     this.notify()
-    return true
+    return note
   }
 
   private nextId(prefix: string): string {
@@ -280,6 +305,12 @@ export class WorkspaceStore {
       case "ask":
         surface = this.buildAsk(id, input, existingNotes, createdAt, now)
         break
+      case "ui":
+        surface = this.buildUi(id, input, existing, existingNotes, createdAt, now)
+        break
+      case "app":
+        surface = this.buildApp(id, input, existing, existingNotes, createdAt, now)
+        break
     }
 
     const idx = this.surfaces.findIndex((s) => s.id === id)
@@ -289,7 +320,12 @@ export class WorkspaceStore {
       this.surfaces.push(surface)
     }
 
-    const shouldFocus = input.focus ?? (this.surfaces.length === 1 || input.kind === "ask" || idx < 0)
+    const shouldFocus =
+      input.focus ??
+      (this.surfaces.length === 1 ||
+        input.kind === "ask" ||
+        ((input.kind === "ui" || input.kind === "app") && Boolean(input.wait)) ||
+        idx < 0)
     if (shouldFocus) {
       this.activeId = surface.id
       surface.unread = false
@@ -386,6 +422,200 @@ export class WorkspaceStore {
     for (const w of list) {
       if (w.timer) clearTimeout(w.timer)
       w.resolve(answer)
+    }
+  }
+
+  setUiValue(surfaceId: string, key: string, value: unknown): boolean {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "ui") return false
+    s.state[key] = value
+    s.updatedAt = Date.now()
+    this.notify()
+    return true
+  }
+
+  recordUiAction(surfaceId: string, action: string): boolean {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "ui") return false
+    const now = Date.now()
+    s.lastAction = { action, at: now }
+    s.updatedAt = now
+    this.setToast(`Action: ${action} (press 's' to send state to agent)`, "info", 2200)
+    return true
+  }
+
+  hasUiWaiter(surfaceId: string): boolean {
+    return (this.uiWaiters.get(surfaceId)?.length ?? 0) > 0
+  }
+
+  submitUi(surfaceId: string, action: string): boolean {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "ui") return false
+    const now = Date.now()
+    const submission: UiSubmission = {
+      status: "submitted",
+      action,
+      state: { ...s.state },
+      submittedAt: now,
+    }
+    s.submission = submission
+    s.lastAction = { action, at: now }
+    s.updatedAt = now
+    this.resolveUiWaiters(surfaceId, submission)
+    this.setToast(`Submitted: ${s.title} (${action})`, "success")
+    return true
+  }
+
+  cancelUi(surfaceId: string): boolean {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "ui") return false
+    const submission: UiSubmission = { status: "cancelled", submittedAt: Date.now() }
+    s.submission = submission
+    s.updatedAt = submission.submittedAt
+    this.resolveUiWaiters(surfaceId, submission)
+    this.setToast(`Cancelled: ${s.title}`, "info")
+    return true
+  }
+
+  waitForUi(surfaceId: string, timeoutMs?: number): Promise<UiSubmission> {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "ui") {
+      return Promise.resolve({ status: "cancelled", submittedAt: Date.now() })
+    }
+    if (s.submission.status === "submitted" || s.submission.status === "cancelled") {
+      return Promise.resolve(s.submission)
+    }
+    return new Promise<UiSubmission>((resolvePromise) => {
+      const waiter: UiWaiter = { resolve: resolvePromise }
+      if (timeoutMs && timeoutMs > 0) {
+        waiter.timer = setTimeout(() => {
+          const list = this.uiWaiters.get(surfaceId)
+          if (list) {
+            const i = list.indexOf(waiter)
+            if (i >= 0) list.splice(i, 1)
+          }
+          resolvePromise({ status: "pending" })
+        }, timeoutMs)
+      }
+      const list = this.uiWaiters.get(surfaceId) ?? []
+      list.push(waiter)
+      this.uiWaiters.set(surfaceId, list)
+    })
+  }
+
+  private resolveUiWaiters(surfaceId: string, submission: UiSubmission): void {
+    const list = this.uiWaiters.get(surfaceId)
+    if (!list) return
+    this.uiWaiters.delete(surfaceId)
+    for (const w of list) {
+      if (w.timer) clearTimeout(w.timer)
+      w.resolve(submission)
+    }
+  }
+
+  setAppState(surfaceId: string, nextState: Record<string, unknown>, customSummary?: string): boolean {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "app") return false
+    s.state = { ...nextState }
+    if (customSummary !== undefined) s.customSummary = customSummary || undefined
+    s.updatedAt = Date.now()
+    this.notify()
+    return true
+  }
+
+  setAppMeta(
+    surfaceId: string,
+    meta: { hints?: string[]; captureKeys?: boolean; customSummary?: string },
+  ): boolean {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "app") return false
+    if (meta.hints !== undefined) s.hints = meta.hints
+    if (meta.captureKeys !== undefined) s.captureKeys = meta.captureKeys
+    if (meta.customSummary !== undefined) s.customSummary = meta.customSummary || undefined
+    this.notify()
+    return true
+  }
+
+  setAppRuntime(
+    surfaceId: string,
+    status: AppSurface["runtimeStatus"],
+    error?: string,
+  ): boolean {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "app") return false
+    s.runtimeStatus = status
+    s.runtimeError = error
+    s.updatedAt = Date.now()
+    this.notify()
+    return true
+  }
+
+  hasAppWaiter(surfaceId: string): boolean {
+    return (this.appWaiters.get(surfaceId)?.length ?? 0) > 0
+  }
+
+  submitApp(surfaceId: string, action: string, state?: Record<string, unknown>): boolean {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "app") return false
+    if (state) s.state = { ...state }
+    const now = Date.now()
+    const submission: UiSubmission = {
+      status: "submitted",
+      action,
+      state: { ...s.state },
+      submittedAt: now,
+    }
+    s.submission = submission
+    s.updatedAt = now
+    this.resolveAppWaiters(surfaceId, submission)
+    this.setToast(`Submitted: ${s.title} (${action})`, "success")
+    return true
+  }
+
+  cancelApp(surfaceId: string): boolean {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "app") return false
+    const submission: UiSubmission = { status: "cancelled", submittedAt: Date.now() }
+    s.submission = submission
+    s.updatedAt = submission.submittedAt
+    this.resolveAppWaiters(surfaceId, submission)
+    this.setToast(`Cancelled: ${s.title}`, "info")
+    return true
+  }
+
+  waitForApp(surfaceId: string, timeoutMs?: number): Promise<UiSubmission> {
+    const s = this.get(surfaceId)
+    if (!s || s.kind !== "app") {
+      return Promise.resolve({ status: "cancelled", submittedAt: Date.now() })
+    }
+    if (s.submission.status === "submitted" || s.submission.status === "cancelled") {
+      return Promise.resolve(s.submission)
+    }
+    return new Promise<UiSubmission>((resolvePromise) => {
+      const waiter: UiWaiter = { resolve: resolvePromise }
+      if (timeoutMs && timeoutMs > 0) {
+        waiter.timer = setTimeout(() => {
+          const list = this.appWaiters.get(surfaceId)
+          if (list) {
+            const i = list.indexOf(waiter)
+            if (i >= 0) list.splice(i, 1)
+          }
+          resolvePromise({ status: "pending" })
+        }, timeoutMs)
+      }
+      const list = this.appWaiters.get(surfaceId) ?? []
+      list.push(waiter)
+      this.appWaiters.set(surfaceId, list)
+    })
+  }
+
+  private resolveAppWaiters(surfaceId: string, submission: UiSubmission): void {
+    const list = this.appWaiters.get(surfaceId)
+    if (!list) return
+    this.appWaiters.delete(surfaceId)
+    for (const w of list) {
+      if (w.timer) clearTimeout(w.timer)
+      w.resolve(submission)
     }
   }
 
@@ -674,6 +904,98 @@ export class WorkspaceStore {
     }
   }
 
+  private buildUi(
+    id: string,
+    input: PresentUiInput,
+    existing: Surface | undefined,
+    notes: Surface["notes"],
+    createdAt: number,
+    now: number,
+  ): UiSurface {
+    const prev = existing && existing.kind === "ui" ? existing : undefined
+    const root: UiNode = input.root ?? input.body ?? { type: "text", content: "(empty ui surface)", tone: "muted" }
+    const preserve = input.preserveState !== false
+    const state: Record<string, unknown> = {
+      ...(input.state ?? {}),
+      ...(preserve && prev ? prev.state : {}),
+    }
+    collectUiDefaults(root, state)
+
+    const submission: UiSubmission = input.wait
+      ? { status: "pending" }
+      : prev && prev.submission.status !== "idle"
+        ? prev.submission
+        : { status: "idle" }
+
+    return {
+      id,
+      kind: "ui",
+      title: input.title || "Interactive UI",
+      root,
+      state,
+      lastAction: prev?.lastAction,
+      submission,
+      origin: input.origin,
+      notes,
+      unread: false,
+      createdAt,
+      updatedAt: now,
+    }
+  }
+
+  private buildApp(
+    id: string,
+    input: PresentAppInput,
+    existing: Surface | undefined,
+    notes: Surface["notes"],
+    createdAt: number,
+    now: number,
+  ): AppSurface {
+    const prev = existing && existing.kind === "app" ? existing : undefined
+    const resolvedPath = input.path ? resolve(input.path) : undefined
+    const hasNewSource = Boolean(resolvedPath || input.code !== undefined)
+    const entryPath = resolvedPath ?? (input.code !== undefined ? undefined : prev?.entryPath)
+    const code = input.code !== undefined ? input.code : resolvedPath ? undefined : prev?.code
+
+    // Live state patch onto an existing running app without restarting its worker when no new source was sent.
+    const stateOnlyUpdate = Boolean(prev && !hasNewSource)
+    const revision = prev ? (stateOnlyUpdate ? prev.revision : prev.revision + 1) : 1
+    const stateRevision = prev ? (input.state ? prev.stateRevision + 1 : prev.stateRevision) : 1
+    const state: Record<string, unknown> = stateOnlyUpdate
+      ? { ...prev!.state, ...(input.state ?? {}) }
+      : { ...(input.state ?? {}) }
+
+    const submission: UiSubmission = input.wait
+      ? { status: "pending" }
+      : prev && prev.submission.status !== "idle" && stateOnlyUpdate
+        ? prev.submission
+        : { status: "idle" }
+
+    const defaultTitle = entryPath ? basename(entryPath) : "Custom App"
+
+    return {
+      id,
+      kind: "app",
+      title: input.title || prev?.title || defaultTitle,
+      entryPath,
+      code,
+      revision,
+      stateRevision,
+      state,
+      customSummary: stateOnlyUpdate ? prev?.customSummary : undefined,
+      hints: stateOnlyUpdate ? prev?.hints : undefined,
+      captureKeys: stateOnlyUpdate ? prev?.captureKeys : undefined,
+      submission,
+      runtimeStatus: stateOnlyUpdate ? prev!.runtimeStatus : "starting",
+      runtimeError: stateOnlyUpdate ? prev?.runtimeError : undefined,
+      origin: input.origin ?? prev?.origin,
+      notes,
+      unread: false,
+      createdAt,
+      updatedAt: now,
+    }
+  }
+
   listSummaries(): SurfaceSummary[] {
     return this.surfaces.map((s) => ({
       id: s.id,
@@ -684,7 +1006,18 @@ export class WorkspaceStore {
       notesCount: s.notes.length,
       updatedAt: s.updatedAt,
       origin: s.origin,
-      status: s.kind === "ask" ? s.answer.status : undefined,
+      status:
+        s.kind === "ask"
+          ? s.answer.status
+          : s.kind === "ui" && s.submission.status !== "idle"
+            ? s.submission.status
+            : s.kind === "app"
+              ? s.runtimeStatus === "error"
+                ? "error"
+                : s.submission.status !== "idle"
+                  ? s.submission.status
+                  : s.runtimeStatus
+              : undefined,
     }))
   }
 
@@ -692,6 +1025,10 @@ export class WorkspaceStore {
     if (surface.kind === "image") {
       const { rgba: _omit, ...rest } = surface
       return { ...rest, hasPixels: Boolean(surface.rgba) }
+    }
+    if (surface.kind === "app") {
+      const { code: rawCode, ...rest } = surface
+      return { ...rest, hasInlineCode: Boolean(rawCode), codeLength: rawCode?.length ?? 0 }
     }
     if (surface.kind === "table") {
       const selected = surface.rows.find((r) => r.id === surface.selectedRowId)
@@ -764,13 +1101,105 @@ export function sortTableRows(surface: TableSurface): { id: string; cells: strin
   return rows
 }
 
+function compactQuote(raw: string, maxLen = 120): string {
+  const flat = raw.replace(/\s+/g, " ").trim()
+  if (flat.length <= maxLen) return `"${flat}"`
+  return `"${flat.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…"`
+}
+
 /**
- * Formats a compact, clean feedback message for human -> agent push-back (`s` hotkey).
+ * Captures a concise snapshot of the surface's active state/selection at the moment a note is created.
  */
-export function formatFeedbackSummary(surface: Surface): string {
+export function captureNoteContext(surface: Surface): string | undefined {
+  if (surface.kind === "ui") {
+    const entries = Object.entries(surface.state)
+    if (entries.length === 0) return undefined
+    return entries.map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")
+  }
+  if (surface.kind === "app") {
+    if (surface.customSummary) return surface.customSummary
+    const entries = Object.entries(surface.state)
+    if (entries.length === 0) return undefined
+    return entries.map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")
+  }
+  if (surface.kind === "table") {
+    const row =
+      surface.rows.find((r) => r.id === surface.selectedRowId) ??
+      surface.rows.find((r) => r.id === surface.highlightedRowId)
+    if (row) {
+      const first = row.cells[0] ?? row.id
+      const second = row.cells[1]
+      return second ? `${first} (${second})` : first
+    }
+    return surface.filter ? `filter="${surface.filter}"` : undefined
+  }
+  if (surface.kind === "file") {
+    const name = basename(surface.path)
+    if (surface.selection?.text) {
+      const s = surface.selection.startLine
+      const e = surface.selection.endLine
+      const range = s !== undefined ? `:L${s}${e && e !== s ? `-${e}` : ""}` : ""
+      return `${name}${range} ${compactQuote(surface.selection.text, 80)}`
+    }
+    if (surface.highlightStart !== undefined) {
+      const range =
+        surface.highlightEnd && surface.highlightEnd !== surface.highlightStart
+          ? `L${surface.highlightStart}-${surface.highlightEnd}`
+          : `L${surface.highlightStart}`
+      return `${name}:${range}`
+    }
+    return name
+  }
+  if (surface.kind === "markdown") {
+    if (surface.selection?.text) {
+      return compactQuote(surface.selection.text, 100)
+    }
+    if (surface.checklist.length > 0) {
+      const done = surface.checklist.filter((c) => c.checked).length
+      return `${done}/${surface.checklist.length} checked`
+    }
+    return undefined
+  }
+  if (surface.kind === "log") {
+    return surface.filter ? `filter="${surface.filter}"` : undefined
+  }
+  if (surface.kind === "ask") {
+    return surface.answer.status === "submitted"
+      ? `answer=${JSON.stringify(surface.answer.value)}`
+      : undefined
+  }
+  return undefined
+}
+
+function shallowStateEqual(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
+  const ka = Object.keys(a)
+  const kb = Object.keys(b)
+  if (ka.length !== kb.length) return false
+  for (const k of ka) {
+    if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) return false
+  }
+  return true
+}
+
+export interface FeedbackFormatOptions {
+  /** Emit only this newly added note under the current state (used on `n` -> Enter). */
+  singleNote?: SurfaceNote
+  /** Include already-transmitted notes as well (used for clipboard copy `y`). */
+  includeAllNotes?: boolean
+}
+
+/**
+ * Formats a compact, clean feedback message for human -> agent push-back.
+ * By default omits notes already transmitted to the agent pane so consecutive sends never duplicate them.
+ */
+export function formatFeedbackSummary(surface: Surface, options?: FeedbackFormatOptions): string {
+  const singleNote = options?.singleNote
   const lines: string[] = [`[bypane · ${surface.title} (${surface.kind})]`]
 
   if (surface.kind === "markdown") {
+    if (surface.selection?.text) {
+      lines.push(`Quote: ${compactQuote(surface.selection.text, 280)}`)
+    }
     if (surface.checklist.length > 0) {
       const done = surface.checklist.filter((c) => c.checked).map((c) => c.text)
       const todo = surface.checklist.filter((c) => !c.checked).map((c) => c.text)
@@ -778,11 +1207,13 @@ export function formatFeedbackSummary(surface: Surface): string {
       if (todo.length > 0) lines.push(`Unchecked (${todo.length}): ${todo.join("; ")}`)
     }
   } else if (surface.kind === "file") {
-    const range =
-      surface.highlightStart !== undefined
-        ? `:${surface.highlightStart}${surface.highlightEnd && surface.highlightEnd !== surface.highlightStart ? `-${surface.highlightEnd}` : ""}`
-        : ""
+    const start = surface.selection?.startLine ?? surface.highlightStart
+    const end = surface.selection?.endLine ?? surface.highlightEnd
+    const range = start !== undefined ? `:${start}${end && end !== start ? `-${end}` : ""}` : ""
     lines.push(`File: ${surface.path}${range}`)
+    if (surface.selection?.text) {
+      lines.push(`Quote: ${compactQuote(surface.selection.text, 280)}`)
+    }
   } else if (surface.kind === "image") {
     lines.push(`Image: ${surface.path}`)
     if (surface.caption) lines.push(`Caption: ${surface.caption}`)
@@ -809,12 +1240,51 @@ export function formatFeedbackSummary(surface: Surface): string {
     } else {
       lines.push(`Status: ${surface.answer.status}`)
     }
+  } else if (surface.kind === "ui") {
+    const entries = Object.entries(surface.state)
+    if (entries.length > 0) {
+      const formatted = entries.map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")
+      lines.push(`State: ${formatted}`)
+    }
+    if (!singleNote) {
+      if (
+        surface.submission.status === "submitted" &&
+        shallowStateEqual(surface.state, surface.submission.state)
+      ) {
+        lines.push(`Submitted action: ${surface.submission.action}`)
+      } else if (surface.lastAction && surface.submission.status !== "submitted") {
+        lines.push(`Last action: ${surface.lastAction.action}`)
+      }
+    }
+  } else if (surface.kind === "app") {
+    if (surface.customSummary) {
+      lines.push(`Summary: ${surface.customSummary}`)
+    }
+    const entries = Object.entries(surface.state)
+    if (entries.length > 0) {
+      const formatted = entries.map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")
+      lines.push(`State: ${formatted}`)
+    }
+    if (
+      !singleNote &&
+      surface.submission.status === "submitted" &&
+      shallowStateEqual(surface.state, surface.submission.state)
+    ) {
+      lines.push(`Submitted action: ${surface.submission.action}`)
+    }
   }
 
-  if (surface.notes.length > 0) {
-    lines.push("Notes:")
-    for (const n of surface.notes) {
-      lines.push(`- ${n.text}`)
+  if (singleNote) {
+    lines.push(`Note: ${singleNote.text}`)
+  } else {
+    const notes = options?.includeAllNotes
+      ? surface.notes
+      : surface.notes.filter((n) => n.sentAt === undefined)
+    if (notes.length > 0) {
+      lines.push("Notes:")
+      for (const n of notes) {
+        lines.push(`- ${n.context ? `[${n.context}] ` : ""}${n.text}`)
+      }
     }
   }
 

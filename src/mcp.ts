@@ -1,6 +1,6 @@
 import { sendIpc } from "./ipc.ts"
 import { detectCallerOrigin } from "./multiplexer.ts"
-import type { IpcRequest, PresentAskInput, PresentInput } from "./types.ts"
+import type { IpcRequest, PresentAppInput, PresentAskInput, PresentInput, PresentUiInput, UiNode } from "./types.ts"
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
@@ -15,17 +15,18 @@ const TOOLS: McpToolDef[] = [
   {
     name: "bypane_present",
     description:
-      "Show or update a visual surface in the user's companion bypane terminal pane (auto-opens a split pane in Rex or tmux if not running). Supports markdown (with interactive checkboxes), file (code/text/binary QuickLook), image (inline PNG), table, chart (braille), and log.",
+      "Show or update a visual surface in the user's companion bypane terminal pane (auto-opens a split pane in Rex or tmux if not running). Supports markdown (with interactive checkboxes), file (code/text/binary QuickLook), image (inline PNG), table, chart (braille), log, and ui (declarative composable generative TUI with sliders, timelines, meters, toggles, charts, and reactive state).",
     inputSchema: {
       type: "object",
       required: ["kind"],
       properties: {
         id: { type: "string", description: "Stable surface ID to update an existing tab in place." },
-        kind: { type: "string", enum: ["markdown", "file", "image", "table", "chart", "log"] },
+        kind: { type: "string", enum: ["markdown", "file", "image", "table", "chart", "log", "ui", "app"] },
         title: { type: "string", description: "Short tab title." },
         focus: { type: "boolean", description: "Whether to focus this tab (default true for new tabs)." },
         content: { type: "string", description: "Markdown or inline text content (for kind=markdown or file)." },
-        path: { type: "string", description: "File or image path (for kind=file or image)." },
+        path: { type: "string", description: "File, image, or .ts/.js app module path (for kind=file, image, or app)." },
+        code: { type: "string", description: "Inline TypeScript/JavaScript tui-sdk app source (for kind=app)." },
         caption: { type: "string", description: "Optional caption (for kind=image or chart)." },
         highlightStart: { type: "number", description: "1-based start line to highlight (for kind=file)." },
         highlightEnd: { type: "number", description: "1-based end line to highlight (for kind=file)." },
@@ -57,6 +58,65 @@ const TOOLS: McpToolDef[] = [
         max: { type: "number" },
         lines: { type: "array", items: { type: "string" }, description: "Log lines (for kind=log)." },
         append: { type: "boolean", description: "Append lines instead of replacing (for kind=log)." },
+        root: {
+          type: "object",
+          description:
+            "Declarative UiNode tree (for kind=ui). Containers: col, row, box, divider. Display: text, badge, stat, markdown, meter, sparkline, chart, canvas, table. Controls: slider, toggle, segmented, select, checkboxes, input, timeline (steps|gantt), button.",
+        },
+        state: {
+          type: "object",
+          description: "Initial reactive state map referenced by control `bind` keys and `{{expr}}` formulas (for kind=ui).",
+        },
+        preserveState: { type: "boolean", description: "Preserve user-edited state when updating same id (default true)." },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: "bypane_ui",
+    description:
+      "Render a custom generative terminal UI in bypane using composable tui-sdk primitives: layout (col, row, box, divider), visuals (text, badge, stat, markdown, meter, sparkline, chart, canvas, table), and interactive controls (slider, toggle, segmented, select, checkboxes, input, timeline [steps|gantt], button). Supports safe reactive `{{expr}}` templates and formula-driven charts/meters. Set `wait: true` with a `submit: true` button for human-gated submission.",
+    inputSchema: {
+      type: "object",
+      required: ["title", "root"],
+      properties: {
+        id: { type: "string", description: "Stable surface ID to update in place." },
+        title: { type: "string", description: "Short tab title." },
+        root: {
+          type: "object",
+          description:
+            "Root UiNode tree (e.g. `{ type: 'col', gap: 1, children: [...] }`). Controls bind to `state[bind]`; text/stat/meter/chart support `{{expr}}` expressions (math: min, max, clamp, round, sqrt, fixed, sin, cos).",
+        },
+        state: { type: "object", description: "Initial state values bound to interactive controls." },
+        preserveState: { type: "boolean", description: "Preserve user edits on in-place updates (default true)." },
+        wait: {
+          type: "boolean",
+          description: "Block until the human presses a `submit: true` button or cancels (default false).",
+        },
+        timeoutMs: { type: "number", description: "Optional wait timeout in milliseconds." },
+        focus: { type: "boolean", description: "Focus this tab (default true)." },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: "bypane_app",
+    description:
+      "Run a custom agent-authored TypeScript/JavaScript `tui` SDK view inside an isolated companion worker process (for arbitrary canvases, shaders, physics/spring visualizers, custom interactive timelines, multi-pane layouts, or games). Module may import anything from `\"tui\"` (drawBox, drawShader, drawCanvas, createCanvas, createChart, createSpring, Listbox, Table, Input, ScrollArea, split, inset, rgb, …) and `\"bypane/primitives\"` (Slider, Toggle, Segmented, Timeline, Button). Export `default function (ctx) { return { view(frame) {}, keys?(key, frame) {}, fps?, hints?, captureKeys?, summary?, dispose? } }` or named `export function view(frame, ctx)`. `ctx` provides `{ id, title, state, setState(patch), submit(action, patch?), send(msg, patch?), toast(msg, tone?), redraw(), onState(fn) }`. Omit `path`/`code` with an existing `id` and `state` to stream live data into a running app without restarting it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string", description: "Stable surface ID (reuse to hot-reload code or stream live state)." },
+        title: { type: "string", description: "Short tab title." },
+        path: { type: "string", description: "Path to a .ts/.js/.mjs module exporting a bypane app." },
+        code: { type: "string", description: "Inline TypeScript/JavaScript module source." },
+        state: { type: "object", description: "Initial state (or live state patch when omitting path/code)." },
+        wait: {
+          type: "boolean",
+          description: "Block until the human triggers `ctx.submit(...)` or cancels (default false).",
+        },
+        timeoutMs: { type: "number", description: "Optional wait timeout in milliseconds." },
+        focus: { type: "boolean", description: "Focus this tab (default true)." },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false },
@@ -183,6 +243,51 @@ export async function handleMcpToolCall(
   if (toolName === "bypane_present") {
     const payload = { ...args, origin } as unknown as PresentInput
     ipcReq = { id: reqId, op: "present", payload }
+  } else if (toolName === "bypane_ui") {
+    const root = (args.root ?? args.body) as UiNode | undefined
+    const payload: PresentUiInput = {
+      id: typeof args.id === "string" ? args.id : undefined,
+      kind: "ui",
+      title: typeof args.title === "string" ? args.title : "Interactive UI",
+      root,
+      state: isObj(args.state) ? args.state : undefined,
+      preserveState: typeof args.preserveState === "boolean" ? args.preserveState : undefined,
+      wait: Boolean(args.wait),
+      origin,
+      focus: args.focus !== false,
+    }
+    if (args.wait === true) {
+      ipcReq = {
+        id: reqId,
+        op: "ui_wait",
+        payload,
+        timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
+      }
+    } else {
+      ipcReq = { id: reqId, op: "present", payload }
+    }
+  } else if (toolName === "bypane_app") {
+    const payload: PresentAppInput = {
+      id: typeof args.id === "string" ? args.id : undefined,
+      kind: "app",
+      title: typeof args.title === "string" ? args.title : undefined,
+      path: typeof args.path === "string" ? args.path : undefined,
+      code: typeof args.code === "string" ? args.code : undefined,
+      state: isObj(args.state) ? args.state : undefined,
+      wait: Boolean(args.wait),
+      origin,
+      focus: args.focus !== false,
+    }
+    if (args.wait === true) {
+      ipcReq = {
+        id: reqId,
+        op: "app_wait",
+        payload,
+        timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
+      }
+    } else {
+      ipcReq = { id: reqId, op: "present", payload }
+    }
   } else if (toolName === "bypane_append_log") {
     const surfaceId = String(args.surfaceId ?? "")
     const lines = Array.isArray(args.lines) ? args.lines.map((l) => String(l)) : []
@@ -248,7 +353,12 @@ export async function handleMcpToolCall(
 
   try {
     const res = await sendIpc(session, ipcReq, {
-      autoDock: autoDock && (toolName === "bypane_present" || toolName === "bypane_ask"),
+      autoDock:
+        autoDock &&
+        (toolName === "bypane_present" ||
+          toolName === "bypane_ui" ||
+          toolName === "bypane_app" ||
+          toolName === "bypane_ask"),
     })
     if (!res.ok) {
       return { text: res.error || "bypane error", isError: true }
@@ -302,7 +412,7 @@ export function serveMcpStdio(session: string): void {
         capabilities: { tools: {} },
         serverInfo: { name: "bypane", title: "bypane", version: "0.1.0" },
         instructions:
-          "bypane is a visual companion terminal pane beside the user's chat. Use bypane_present to show Markdown plans/checklists, files/images, tables, charts, or logs, and bypane_ask for interactive human-only decisions. Use bypane_state to read back checked items and notes.",
+          "bypane is a visual companion terminal pane beside the user's chat. Use bypane_present for Markdown plans/checklists, files/images, tables, charts, or logs; bypane_ui to compose custom generative terminal UIs (sliders, toggles, segmented controls, interactive timelines, reactive meters/charts, and buttons); bypane_ask for human-only decisions; and bypane_state to read back interactive state and notes.",
       })
     } else if (method === "ping") {
       reply(id, {})

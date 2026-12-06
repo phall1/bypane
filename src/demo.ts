@@ -173,5 +173,271 @@ export function loadDemoSurfaces(store: WorkspaceStore): void {
     focus: false,
   })
 
+  store.present({
+    id: "demo-tuner",
+    kind: "ui",
+    title: "Rollout Tuner",
+    origin: { mux: "standalone", label: "demo-agent" },
+    focus: false,
+    state: {
+      replicas: 4,
+      canaryPct: 20,
+      region: "us-east",
+      autoRollback: true,
+    },
+    root: {
+      type: "col",
+      gap: 1,
+      children: [
+        {
+          type: "row",
+          gap: 1,
+          children: [
+            {
+              type: "box",
+              title: "Est. Cost",
+              child: {
+                type: "stat",
+                label: "{{replicas}} pods · {{region}}",
+                value: "${{replicas * 38}}/mo",
+                delta: "{{region == 'global' ? '+2x edge' : 'single region'}}",
+                tone: "{{replicas > 10 ? 'warn' : 'primary'}}",
+              },
+            },
+            {
+              type: "box",
+              title: "Projected p99",
+              child: {
+                type: "stat",
+                label: "at {{canaryPct}}% traffic",
+                value: "{{round(14 + 48 / sqrt(replicas))}} ms",
+                delta: "{{autoRollback ? 'guard ON' : 'guard OFF'}}",
+                tone: "{{replicas >= 4 ? 'success' : 'warn'}}",
+              },
+            },
+            {
+              type: "box",
+              title: "Blast Radius",
+              child: {
+                type: "meter",
+                label: "Canary exposure",
+                value: "{{canaryPct}}",
+                min: 0,
+                max: 100,
+                format: "{{percent}}%",
+                tone: "{{canaryPct > 50 ? 'warn' : 'success'}}",
+              },
+            },
+          ],
+        },
+        {
+          type: "box",
+          title: "Controls (Tab to focus · ←/→ or drag sliders)",
+          children: [
+            {
+              type: "slider",
+              bind: "replicas",
+              label: "Replicas",
+              min: 1,
+              max: 16,
+              step: 1,
+              unit: "pods",
+            },
+            {
+              type: "slider",
+              bind: "canaryPct",
+              label: "Canary traffic",
+              min: 5,
+              max: 100,
+              step: 5,
+              unit: "%",
+            },
+            {
+              type: "segmented",
+              bind: "region",
+              label: "Region",
+              options: [
+                { value: "us-east", label: "us-east" },
+                { value: "eu-west", label: "eu-west" },
+                { value: "global", label: "global" },
+              ],
+            },
+            {
+              type: "toggle",
+              bind: "autoRollback",
+              label: "Auto-rollback on error spike",
+              description: "halts rollout if 5xx > 0.5%",
+            },
+          ],
+        },
+        {
+          type: "chart",
+          title: "Simulated p99 Latency Curve",
+          unit: "ms",
+          min: 0,
+          max: 80,
+          series: [
+            {
+              name: "p99",
+              color: "#7aa2ff",
+              values: {
+                points: 24,
+                expr: "round(14 + (48 / sqrt(replicas)) * (0.65 + 0.55 * t) + sin(t * 9) * 1.6, 1)",
+              },
+            },
+            {
+              name: "p50",
+              color: "#5fd787",
+              values: {
+                points: 24,
+                expr: "round(6 + (16 / sqrt(replicas)) * (0.75 + 0.35 * t), 1)",
+              },
+            },
+          ],
+        },
+        {
+          type: "row",
+          gap: 1,
+          children: [
+            {
+              type: "button",
+              action: "preset-safe",
+              label: "Safe Default",
+              set: { replicas: 4, canaryPct: 10, region: "us-east", autoRollback: true },
+            },
+            {
+              type: "button",
+              action: "preset-scale",
+              label: "High Scale",
+              set: { replicas: 12, canaryPct: 50, region: "global", autoRollback: true },
+            },
+            {
+              type: "button",
+              action: "apply",
+              label: "Apply Rollout",
+              variant: "primary",
+              submit: true,
+            },
+          ],
+        },
+      ],
+    },
+  })
+
+  store.present({
+    id: "demo-timeline",
+    kind: "ui",
+    title: "Release Timeline",
+    origin: { mux: "standalone", label: "demo-agent" },
+    focus: false,
+    state: {
+      stage: "canary",
+    },
+    root: {
+      type: "col",
+      gap: 1,
+      children: [
+        {
+          type: "box",
+          title: "Pipeline Waterfall (↑/↓ or click stage to inspect)",
+          child: {
+            type: "timeline",
+            bind: "stage",
+            mode: "gantt",
+            unit: "s",
+            min: 0,
+            max: 120,
+            items: [
+              {
+                id: "typecheck",
+                label: "Typecheck & Lint",
+                status: "done",
+                start: 0,
+                end: 14,
+                meta: "14s",
+                detail: "tsc --noEmit passed across 12 source files with 0 warnings.",
+              },
+              {
+                id: "build",
+                label: "scriptc Native Build",
+                status: "done",
+                start: 14,
+                end: 36,
+                meta: "22s",
+                detail: "Compiled 1.9 MB native binary (darwin-arm64 + linux-x64).",
+              },
+              {
+                id: "tests",
+                label: "Headless TUI Suite",
+                status: "done",
+                start: 36,
+                end: 58,
+                meta: "22s",
+                detail: "All createTestApp, IPC socket, MCP, and gate tests green.",
+              },
+              {
+                id: "canary",
+                label: "Canary Rollout (20%)",
+                status: "active",
+                start: 58,
+                end: 94,
+                meta: "live",
+                detail: "Monitoring p99 latency (0.25 ms) and error rate (0.00%) across canary nodes.",
+              },
+              {
+                id: "global",
+                label: "Global Promotion",
+                status: "pending",
+                start: 94,
+                end: 120,
+                meta: "queued",
+                detail: "Awaiting human approval or automated canary bake completion.",
+              },
+            ],
+          },
+        },
+        {
+          type: "box",
+          title: "Selected Stage · {{stage_item.label}}",
+          children: [
+            {
+              type: "row",
+              gap: 2,
+              children: [
+                {
+                  type: "stat",
+                  label: "Status",
+                  value: "{{upper(stage_item.status)}}",
+                  tone: "{{stage_item.status == 'done' ? 'success' : stage_item.status == 'active' ? 'primary' : 'muted'}}",
+                },
+                {
+                  type: "stat",
+                  label: "Window",
+                  value: "{{stage_item.start}}s → {{stage_item.end}}s",
+                  delta: "{{stage_item.end - stage_item.start}}s span",
+                  tone: "code",
+                },
+              ],
+            },
+            {
+              type: "text",
+              content: "{{stage_item.detail}}",
+              tone: "default",
+            },
+          ],
+        },
+        {
+          type: "meter",
+          label: "Overall release progress",
+          value: 72,
+          min: 0,
+          max: 100,
+          format: "{{percent}}% complete",
+          tone: "primary",
+        },
+      ],
+    },
+  })
+
   store.focus("demo-plan")
 }

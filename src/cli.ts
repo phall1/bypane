@@ -15,9 +15,12 @@ import type {
   ChartSeriesDef,
   IpcRequest,
   IpcResponse,
+  PresentAppInput,
   PresentAskInput,
   PresentInput,
+  PresentUiInput,
   TableColumnDef,
+  UiNode,
 } from "./types.ts"
 import { bypaneTheme, createBypaneUi } from "./ui.ts"
 
@@ -34,6 +37,8 @@ Usage:
   bypane chart --series name:1,2,3 [flags]       Show braille chart (flags or JSON stdin)
   bypane log [--title <t>] [--id <id>] [--append] Stream lines from stdin into a log surface
   bypane ask --prompt <q> [flags]                Ask human a gated decision (blocks until submit)
+  bypane ui [spec.json] [--wait] [flags]         Render a generative UI tree (sliders, timelines, charts…)
+  bypane app [file.ts] [--code <ts>] [flags]     Run a custom tui-sdk app in an isolated companion worker
   bypane list | state [id] | close [id] | demo   Inspect or manage active workspace
 
 Global flags:
@@ -83,6 +88,7 @@ function parseArgv(argv: string[]): ParsedArgs {
           key === "yes" ||
           key === "force" ||
           key === "append" ||
+          key === "wait" ||
           key === "no-wait" ||
           key === "no-dock" ||
           key === "no-focus" ||
@@ -131,6 +137,8 @@ function parseArgv(argv: string[]): ParsedArgs {
     "chart",
     "log",
     "ask",
+    "ui",
+    "app",
     "list",
     "state",
     "close",
@@ -278,6 +286,38 @@ export function createIpcHandler(
         const answer = await store.waitForAsk(surface.id, req.timeoutMs)
         return { id: req.id, ok: true, data: { id: surface.id, answer } }
       }
+      case "ui_wait": {
+        const surface = store.present({ ...req.payload, wait: true })
+        redraw()
+        const submission = await store.waitForUi(surface.id, req.timeoutMs)
+        const latest = store.get(surface.id)
+        return {
+          id: req.id,
+          ok: true,
+          data: {
+            id: surface.id,
+            submission,
+            state: latest && latest.kind === "ui" ? latest.state : {},
+            notes: latest?.notes ?? [],
+          },
+        }
+      }
+      case "app_wait": {
+        const surface = store.present({ ...req.payload, wait: true })
+        redraw()
+        const submission = await store.waitForApp(surface.id, req.timeoutMs)
+        const latest = store.get(surface.id)
+        return {
+          id: req.id,
+          ok: true,
+          data: {
+            id: surface.id,
+            submission,
+            state: latest && latest.kind === "app" ? latest.state : {},
+            notes: latest?.notes ?? [],
+          },
+        }
+      }
       case "list":
         return { id: req.id, ok: true, data: { session: store.session, surfaces: store.listSummaries() } }
       case "get_state":
@@ -343,6 +383,17 @@ async function pushDemoToSession(
         origin,
         focus: false,
       }
+    } else if (s.kind === "ui") {
+      payload = {
+        id: s.id,
+        kind: "ui",
+        title: s.title,
+        root: s.root,
+        state: s.state,
+        wait: s.submission.status === "pending",
+        origin,
+        focus: false,
+      }
     } else {
       continue
     }
@@ -394,6 +445,7 @@ async function runTuiMode(session: string, loadDemo: boolean): Promise<void> {
   const code = await app.done()
   clearInterval(toastTimer)
   unsub()
+  ui.dispose()
   server.close()
   process.exit(code)
 }
@@ -656,6 +708,105 @@ async function main(): Promise<void> {
     const res = await sendIpc(
       session,
       wait ? { id: reqId, op: "ask_wait", payload } : { id: reqId, op: "present", payload },
+      { autoDock },
+    )
+    if (!res.ok) {
+      process.stderr.write(`Error: ${res.error}\n`)
+      process.exit(1)
+    }
+    process.stdout.write(`${JSON.stringify(res.data)}\n`)
+    return
+  }
+
+  if (parsed.command === "ui") {
+    const file = parsed.positionals[0]
+    const raw = (file ? readFileSync(resolve(file), "utf8") : await readStdinAll()).trim()
+    if (!raw) {
+      process.stderr.write('Usage: cat ui.json | bypane ui [--id <id>] [--title <t>] [--wait]\n')
+      process.exit(1)
+    }
+    const spec = JSON.parse(raw) as Record<string, unknown>
+    const isBareNode = typeof spec.type === "string" && !("root" in spec) && !("body" in spec)
+    const root = (isBareNode ? spec : (spec.root ?? spec.body)) as UiNode | undefined
+    if (!root || typeof root !== "object" || typeof root.type !== "string") {
+      process.stderr.write("Error: UI spec must include a valid root/body node with a `type` field.\n")
+      process.exit(1)
+    }
+    const wait = Boolean(parsed.flags.wait || spec.wait)
+    const payload: PresentUiInput = {
+      id: strFlag(parsed.flags, "id") ?? (typeof spec.id === "string" ? spec.id : undefined),
+      kind: "ui",
+      title: strFlag(parsed.flags, "title") ?? (typeof spec.title === "string" ? spec.title : "Interactive UI"),
+      root,
+      state:
+        spec.state && typeof spec.state === "object" && !Array.isArray(spec.state)
+          ? (spec.state as Record<string, unknown>)
+          : undefined,
+      preserveState: typeof spec.preserveState === "boolean" ? spec.preserveState : undefined,
+      wait,
+      origin,
+      focus: wait ? true : focus,
+    }
+    const res = await sendIpc(
+      session,
+      wait ? { id: reqId, op: "ui_wait", payload } : { id: reqId, op: "present", payload },
+      { autoDock },
+    )
+    if (!res.ok) {
+      process.stderr.write(`Error: ${res.error}\n`)
+      process.exit(1)
+    }
+    process.stdout.write(`${JSON.stringify(res.data)}\n`)
+    return
+  }
+
+  if (parsed.command === "app") {
+    const file = parsed.positionals[0]
+    const inlineFlag = strFlag(parsed.flags, "code")
+    const stateRaw = strFlag(parsed.flags, "state")
+    let state: Record<string, unknown> | undefined
+    if (stateRaw !== undefined) {
+      try {
+        const parsedState = JSON.parse(stateRaw) as unknown
+        if (!parsedState || typeof parsedState !== "object" || Array.isArray(parsedState)) {
+          throw new Error("--state must be a JSON object")
+        }
+        state = parsedState as Record<string, unknown>
+      } catch (err) {
+        process.stderr.write(`Error parsing --state JSON: ${(err as Error).message}\n`)
+        process.exit(1)
+      }
+    }
+
+    const id = strFlag(parsed.flags, "id")
+    const stdinCode = !file && inlineFlag === undefined && !(id && state) ? await readStdinAll() : ""
+    const code = inlineFlag !== undefined ? inlineFlag : stdinCode.trim() ? stdinCode : undefined
+    const absPath = file ? resolve(file) : undefined
+
+    if (!absPath && code === undefined && !(id && state)) {
+      process.stderr.write(
+        'Usage: bypane app <view.ts> [--id <id>] [--title <t>] [--state \'{"k":1}\'] [--wait]\n' +
+          "   or: cat view.ts | bypane app --id <id> --title <t>\n" +
+          '   or: bypane app --id <existing-id> --state \'{"k":2}\'\n',
+      )
+      process.exit(1)
+    }
+
+    const wait = Boolean(parsed.flags.wait)
+    const payload: PresentAppInput = {
+      id,
+      kind: "app",
+      title: strFlag(parsed.flags, "title"),
+      path: absPath,
+      code,
+      state,
+      wait,
+      origin,
+      focus: wait ? true : focus,
+    }
+    const res = await sendIpc(
+      session,
+      wait ? { id: reqId, op: "app_wait", payload } : { id: reqId, op: "present", payload },
       { autoDock },
     )
     if (!res.ok) {

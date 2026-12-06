@@ -3,10 +3,12 @@ name: bypane
 description: >
   Use bypane to project interactive visual surfaces (Markdown plans with
   checklists, QuickLook files and PNG images, filterable tables, braille charts,
-  live logs, and human-gated decisions) into a companion terminal pane beside
-  the user's chat. Use when sharing plans, screenshots, binary files, comparison
-  tables, metric series, or multi-option decisions that are easier to inspect or
-  act on spatially than in scrolling chat text.
+  live logs, human-gated decisions, and custom generative TUIs with sliders,
+  toggles, segmented pickers, meters, and interactive timelines) into a companion
+  terminal pane beside the user's chat. Use when sharing plans, screenshots,
+  binary files, comparison tables, metric series, multi-option decisions, or
+  bespoke interactive controls that are easier to comprehend and manipulate
+  spatially than in scrolling chat text.
 license: MIT
 ---
 
@@ -31,6 +33,18 @@ active pane without stealing focus.
 - **Branching human decisions (`ask`):** Use `ask` for explicit select,
   multiselect, text, or confirm prompts. `ask` is strictly human-gated—agents
   can pre-highlight an option, never submit on the user's behalf.
+- **Custom generative TUIs (`ui`):** When a preset isn't enough, compose an
+  interactive surface from `tui-sdk` primitives—`col`, `row`, `box`, `divider`,
+  `text`, `badge`, `stat`, `markdown`, `meter`, `sparkline`, `chart`, `canvas`,
+  `table`, `slider`, `toggle`, `segmented`, `select`, `checkboxes`, `input`,
+  `timeline` (`steps` | `gantt`), and `button`—with reactive `{{expr}}` formulas,
+  human-gated `submit: true` buttons, and automatic state push-back.
+- **Arbitrary `tui-sdk` apps (`app`):** When you need custom drawing, shaders,
+  live animations, interactive canvases, physics/motion visualizers, or bespoke
+  multi-pane tools beyond declarative primitives, push a TypeScript/JavaScript
+  module with `bypane app` / `bypane_app`. It runs inside an isolated worker
+  with full access to `"tui"` and `"bypane/primitives"`, sharing `bypane`'s
+  tabs, scoped notes (`n`), and push-back (`ctx.submit`, `ctx.send`, `s`).
 
 Do not use `bypane` for short one-line replies or routine command noise.
 
@@ -42,7 +56,9 @@ same workspace socket).
 
 ### MCP tools (`bypane mcp`)
 
-- `bypane_present` — show or update `markdown`, `file`, `image`, `table`, `chart`, or `log`
+- `bypane_present` — show or update `markdown`, `file`, `image`, `table`, `chart`, `log`, `ui`, or `app`
+- `bypane_ui` — compose a custom generative terminal UI tree (`root`, `state`, optional `wait: true` with human-gated `submit: true` button)
+- `bypane_app` — run arbitrary TypeScript/JavaScript `tui` SDK code in an isolated companion worker (`path` or inline `code`, live `state` streaming, optional `wait: true` with `ctx.submit`)
 - `bypane_append_log` — append lines to an existing `log` surface
 - `bypane_ask` — human-gated `select` | `multiselect` | `text` | `confirm` (blocks until submitted unless `wait: false`)
 - `bypane_list` — list open tabs and active surface
@@ -80,7 +96,32 @@ bypane chart --id latency --title "Latency" --unit ms \
 bypane ask --id deploy --title "Deploy" --mode select \
   --prompt "Pick rollout channel" --option canary --option prod
 
-# Read back human edits (checked tasks, notes, selected table rows)
+# Compose a generative interactive UI (sliders, timelines, reactive stats/charts)
+bypane ui --id tuner --title "Rollout Tuner" --wait <<'EOF'
+{
+  "state": { "replicas": 4, "canaryPct": 20, "region": "us-east", "autoRollback": true },
+  "root": {
+    "type": "col", "gap": 1,
+    "children": [
+      { "type": "row", "gap": 1, "children": [
+        { "type": "box", "title": "Cost", "child": { "type": "stat", "label": "{{replicas}} pods", "value": "${{replicas * 38}}/mo" } },
+        { "type": "box", "title": "Exposure", "child": { "type": "meter", "value": "{{canaryPct}}", "min": 0, "max": 100 } }
+      ]},
+      { "type": "slider", "bind": "replicas", "label": "Replicas", "min": 1, "max": 16, "step": 1, "unit": "pods" },
+      { "type": "slider", "bind": "canaryPct", "label": "Canary", "min": 5, "max": 100, "step": 5, "unit": "%" },
+      { "type": "segmented", "bind": "region", "label": "Region", "options": ["us-east", "eu-west", "global"] },
+      { "type": "toggle", "bind": "autoRollback", "label": "Auto-rollback on error spike" },
+      { "type": "button", "action": "apply", "label": "Apply Rollout", "variant": "primary", "submit": true }
+    ]
+  }
+}
+EOF
+
+# Run an arbitrary custom tui-sdk TypeScript app (or stream live state updates)
+bypane app examples/spring-studio.ts --id spring --title "Spring Studio"
+bypane app --id spring --state '{"stiffness":320,"damping":20}'
+
+# Read back human edits (checked tasks, notes, selected table rows, UI/app state)
 bypane state
 bypane state plan
 ```
@@ -88,7 +129,8 @@ bypane state plan
 ## Updating in place & reading feedback
 
 - Reuse `--id <stable-id>` (or `id` in MCP) when updating an existing plan,
-  table, or chart so you refresh the same tab instead of spawning duplicates.
-- When the user presses `s` in `bypane`, a compact `[bypane · <Title> (<kind>)]`
-  summary of their checked items, selected row, or notes is sent into your
-  pane—treat it as direct user feedback on that surface.
+  table, chart, UI, or app so you refresh the same tab instead of spawning duplicates.
+- When the user highlights a Markdown/code fragment and adds a note (`n` → `Enter`),
+  clicks a `submit` button, or presses `s` in `bypane`, a compact `[bypane · <Title> (<kind>)]`
+  block with the active state or `Quote:` snippet is sent into your pane without duplicating
+  previously transmitted notes.
