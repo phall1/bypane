@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -12,6 +12,7 @@ import { createDemoPng, loadDemoSurfaces } from "../src/demo.ts"
 import { evalExpr, evalNumber, evalSeriesValues, interpolateText } from "../src/expr.ts"
 import { sendIpc, startIpcServer } from "../src/ipc.ts"
 import { handleMcpToolCall } from "../src/mcp.ts"
+import { discoverMcpTargets, removeMcpTarget } from "../src/mcp-register.ts"
 import { decodePng, isPngBuffer } from "../src/png.ts"
 import { runSetupWizard } from "../src/setup.ts"
 import { BYPANE_SKILL_MD, discoverSkillTargets, installSkillTo, removeSkillFrom } from "../src/skill.ts"
@@ -53,7 +54,7 @@ test("Markdown surface syncs checklist toggles, saves notes, and sends structure
     id: "plan",
     kind: "markdown",
     title: "Plan",
-    content: "# Ship Plan\n\n- [x] Done task\n- [ ] Next task\n",
+    content: "# Ship Plan\n\n- [x] Done task\n- [ ] Next task\n\n```bash\n- [ ] Not a real checklist item\n```\n",
     origin: { mux: "rex", paneId: "block:test-origin" },
   })
 
@@ -1016,6 +1017,83 @@ test("Markdown and File surfaces support mouse drag fragment highlight, quoted n
     assert.ok(sent[1]!.includes("Note: make this configurable"))
   } finally {
     unlinkSync(codePath)
+  }
+})
+
+test("bypane setup automatically registers and cleanly removes MCP across Claude, Codex, Antigravity, OpenCode, and Cursor", async () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "bypane-mcp-home-"))
+  try {
+    // Seed existing configs for all 5 harnesses to verify non-destructive merging!
+    mkdirSync(join(fakeHome, ".claude"), { recursive: true })
+    writeFileSync(
+      join(fakeHome, ".claude.json"),
+      JSON.stringify({ mcpServers: { existing: { type: "stdio", command: "foo", args: [] } }, otherKey: 42 }),
+    )
+    mkdirSync(join(fakeHome, ".codex"), { recursive: true })
+    writeFileSync(join(fakeHome, ".codex", "config.toml"), '[mcp_servers.other]\ncommand = "bar"\n')
+    mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true })
+    writeFileSync(join(fakeHome, ".gemini", "config", "mcp_config.json"), JSON.stringify({ mcpServers: { deja: { command: "deja", args: ["mcp"] } } }))
+    mkdirSync(join(fakeHome, ".config", "opencode"), { recursive: true })
+    writeFileSync(join(fakeHome, ".config", "opencode", "opencode.json"), JSON.stringify({ mcp: { keenable: { type: "remote", url: "https://example.com" } } }))
+    mkdirSync(join(fakeHome, ".cursor"), { recursive: true })
+
+    let out = ""
+    await runSetupWizard({
+      yes: true,
+      overrideHome: fakeHome,
+      writeOut: (s) => {
+        out += s
+      },
+      installCli: () => ({ status: "installed", via: "mock" }),
+    })
+
+    // All 5 harnesses should now report registered while preserving pre-existing servers!
+    const targets = discoverMcpTargets(fakeHome)
+    assert.equal(targets.length, 5)
+    for (const t of targets) {
+      assert.equal(t.detected, true, `Expected ${t.id} detected`)
+      assert.equal(t.installed, true, `Expected ${t.id} registered`)
+    }
+    assert.ok(out.includes("MCP installed (claude)"))
+    assert.ok(out.includes("MCP installed (codex)"))
+    assert.ok(out.includes("MCP installed (agy)"))
+    assert.ok(out.includes("MCP installed (opencode)"))
+    assert.ok(out.includes("MCP installed (cursor)"))
+
+    // Verify existing keys were preserved intact
+    const claudeJson = JSON.parse(readFileSync(join(fakeHome, ".claude.json"), "utf8")) as {
+      otherKey: number
+      mcpServers: Record<string, { command: string; args: string[] }>
+    }
+    assert.equal(claudeJson.otherKey, 42)
+    assert.ok(claudeJson.mcpServers.existing)
+    assert.equal(claudeJson.mcpServers.bypane?.command, "bypane")
+    assert.deepEqual(claudeJson.mcpServers.bypane?.args, ["mcp"])
+
+    const codexToml = readFileSync(join(fakeHome, ".codex", "config.toml"), "utf8")
+    assert.ok(codexToml.includes("[mcp_servers.other]"))
+    assert.ok(codexToml.includes("[mcp_servers.bypane]"))
+
+    const opencodeJson = JSON.parse(readFileSync(join(fakeHome, ".config", "opencode", "opencode.json"), "utf8")) as {
+      mcp: Record<string, { type: string; command?: string[] }>
+    }
+    assert.ok(opencodeJson.mcp.keenable)
+    assert.equal(opencodeJson.mcp.bypane?.type, "local")
+    assert.deepEqual(opencodeJson.mcp.bypane?.command, ["bypane", "mcp"])
+
+    // Clean removal removes ONLY bypane and leaves other entries intact
+    for (const t of targets) {
+      const rm = removeMcpTarget(t, fakeHome)
+      assert.equal(rm.status, "removed")
+    }
+    const afterTargets = discoverMcpTargets(fakeHome)
+    for (const t of afterTargets) {
+      assert.equal(t.installed, false, `Expected ${t.id} removed`)
+    }
+    assert.ok(readFileSync(join(fakeHome, ".codex", "config.toml"), "utf8").includes("[mcp_servers.other]"))
+    assert.ok(JSON.parse(readFileSync(join(fakeHome, ".claude.json"), "utf8")).mcpServers.existing)
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true })
   }
 })
 

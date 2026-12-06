@@ -34,13 +34,40 @@ import type {
 import { collectUiDefaults } from "./ui-surface.ts"
 
 const CHECKLIST_RE = /^(\s*[-*+]\s+\[)([ xX])(\]\s+)(.*)$/
+const FENCE_RE = /^\s*(`{3,}|~{3,})(.*)$/
+
+function nextFenceState(
+  line: string,
+  fence: { char: string; len: number } | null,
+): { char: string; len: number } | null {
+  const m = FENCE_RE.exec(line)
+  if (!m) return fence
+  const marker = m[1]!
+  const ch = marker[0]!
+  const rest = m[2]!.trim()
+  if (!fence) {
+    // Opening fence (info string on backtick fence cannot contain backticks).
+    if (ch === "`" && rest.includes("`")) return null
+    return { char: ch, len: marker.length }
+  }
+  // Closing fence: same char, at least as long, nothing else on the line.
+  if (ch === fence.char && marker.length >= fence.len && rest.length === 0) {
+    return null
+  }
+  return fence
+}
 
 export function extractChecklist(markdown: string): ChecklistItem[] {
   const lines = markdown.split(/\r?\n/)
   const items: ChecklistItem[] = []
   let idx = 0
+  let fence: { char: string; len: number } | null = null
   for (let i = 0; i < lines.length; i++) {
-    const match = CHECKLIST_RE.exec(lines[i]!)
+    const line = lines[i]!
+    const prevFence = fence
+    fence = nextFenceState(line, fence)
+    if (prevFence || fence) continue
+    const match = CHECKLIST_RE.exec(line)
     if (match) {
       items.push({
         index: idx++,
@@ -59,8 +86,13 @@ export function applyChecklistState(
 ): { content: string; checklist: ChecklistItem[] } {
   const lines = markdown.split(/\r?\n/)
   let idx = 0
+  let fence: { char: string; len: number } | null = null
   for (let i = 0; i < lines.length; i++) {
-    const match = CHECKLIST_RE.exec(lines[i]!)
+    const line = lines[i]!
+    const prevFence = fence
+    fence = nextFenceState(line, fence)
+    if (prevFence || fence) continue
+    const match = CHECKLIST_RE.exec(line)
     if (match) {
       const checked = checkedIndexes.has(idx)
       lines[i] = `${match[1]}${checked ? "x" : " "}${match[3]}${match[4]}`

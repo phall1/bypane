@@ -1,83 +1,67 @@
 ---
 name: bypane
 description: >
-  Use bypane to project interactive visual surfaces (Markdown plans with
-  checklists, QuickLook files and PNG images, filterable tables, braille charts,
-  live logs, human-gated decisions, and custom generative TUIs with sliders,
-  toggles, segmented pickers, meters, and interactive timelines) into a companion
-  terminal pane beside the user's chat. Use when sharing plans, screenshots,
-  binary files, comparison tables, metric series, multi-option decisions, or
-  bespoke interactive controls that are easier to comprehend and manipulate
-  spatially than in scrolling chat text.
+  Companion terminal pane beside the user's chat (auto-splits in Rex/tmux).
+  Load and use proactively BEFORE: presenting a multi-step plan or checklist,
+  asking the user to review a file/README/diff/code snippet, showing a
+  comparison table (3+ rows) or numeric chart, sharing a screenshot or binary
+  file (PDF/video), asking the user to pick between options or approve an
+  action, or tuning 2+ parameters interactively. Supports drag-to-quote inline
+  comments, generative TUIs (`bypane ui`), and custom `tui-sdk` apps (`bypane app`).
 license: MIT
 ---
 
 # bypane
 
-`bypane` is a 2 ms companion terminal pane shared between you and the user.
-Inside Rex or tmux, calling `bypane` auto-splits a companion pane beside the
-active pane without stealing focus.
+`bypane` is a companion terminal pane shared between you and the user. Inside
+Rex or tmux, calling any `bypane_*` MCP tool or `bypane` CLI command auto-splits
+the pane beside chat without stealing focus.
 
-## When to use bypane
+## When to use bypane (instead of dumping into chat)
 
-- **Plans & checklists (`markdown`):** Push multi-step plans with `- [ ]` tasks
-  instead of printing long walls of text in chat. The user can toggle tasks
-  directly and leave notes (`n`); read their edits back with `state`.
-- **Files, screenshots & binaries (`show`):** Push code snippets with line
-  ranges (`path:start-end`), PNG screenshots (rendered inline via Kitty/Ghostty
-  or half-blocks), or binary files (PDFs, videos, archives) so the user can
-  press `o` to open them on their local host (`rex open` / `open`).
-- **Comparisons & data (`table` / `chart` / `log`):** Push structured rows as a
-  filterable, sortable table, numeric series as a braille chart, or streaming
-  output as a live log surface.
-- **Branching human decisions (`ask`):** Use `ask` for explicit select,
-  multiselect, text, or confirm prompts. `ask` is strictly human-gated—agents
-  can pre-highlight an option, never submit on the user's behalf.
-- **Custom generative TUIs (`ui`):** When a preset isn't enough, compose an
-  interactive surface from `tui-sdk` primitives—`col`, `row`, `box`, `divider`,
-  `text`, `badge`, `stat`, `markdown`, `meter`, `sparkline`, `chart`, `canvas`,
-  `table`, `slider`, `toggle`, `segmented`, `select`, `checkboxes`, `input`,
-  `timeline` (`steps` | `gantt`), and `button`—with reactive `{{expr}}` formulas,
-  human-gated `submit: true` buttons, and automatic state push-back.
-- **Arbitrary `tui-sdk` apps (`app`):** When you need custom drawing, shaders,
-  live animations, interactive canvases, physics/motion visualizers, or bespoke
-  multi-pane tools beyond declarative primitives, push a TypeScript/JavaScript
-  module with `bypane app` / `bypane_app`. It runs inside an isolated worker
-  with full access to `"tui"` and `"bypane/primitives"`, sharing `bypane`'s
-  tabs, scoped notes (`n`), and push-back (`ctx.submit`, `ctx.send`, `s`).
+Use `bypane` by default whenever the user is in Rex/tmux and you are about to do
+any of the following:
 
-Do not use `bypane` for short one-line replies or routine command noise.
+| Situation | Tool / Command | Why instead of chat |
+| :--- | :--- | :--- |
+| Plan or checklist (3+ steps) | `bypane_present` (`markdown`) / `bypane md` | User checks off `- [ ]` tasks and comments without scrolling away |
+| Asking user to review a doc, README, config, or code range | `bypane_present` (`file`/`markdown`) / `bypane show path:start-end` | User can drag-select any phrase or lines and press `n` to quote-comment |
+| Comparing 3+ options, benchmarks, or rows | `bypane_present` (`table`) / `bypane table` | Live `/` filter, `r` numeric sort, row selection |
+| Time-series, latency, or benchmark metrics | `bypane_present` (`chart`) / `bypane chart` | Braille line chart with min/max/last stats |
+| Screenshot, PDF, video, or archive | `bypane_present` (`image`/`file`) / `bypane show <path>` | Inline PNG preview + `o` opens remotely on host (`rex open`) |
+| Asking user to pick an option, multi-select, or confirm | `bypane_ask` / `bypane ask` | Structured human-only gate instead of numbered chat text |
+| Tuning 2+ parameters, presets, or inspecting a timeline | `bypane_ui` / `bypane ui` | Live sliders, toggles, segmented pickers, reactive `{{expr}}` stats, Gantt/step timeline |
+| Custom visualization, shader, canvas, physics, or bespoke tool | `bypane_app` / `bypane app` | Isolated TypeScript `tui-sdk` worker with full drawing and mouse/keyboard |
+
+### Behavioral rules
+
+- **Open `bypane` yourself — never tell the user to launch it manually.** Calling `bypane_*` or `bypane ...` auto-docks the pane automatically.
+<!-- failed: agent described how to run a demo instead of opening it in bypane itself (2026-12-06); outcome: agent projects surfaces directly; n=1 -->
+- **Do not duplicate the full body in chat.** Push the plan, file, table, or UI to `bypane`, then write a 1–3 sentence pointer in chat.
+<!-- failed: pasting full plans/options in chat made bypane redundant and cluttered scrolling text (2026-12-06); outcome: concise chat pointer paired with live companion pane; n=1 -->
+- **Use `bypane_ask` / `bypane ask` for multi-option choices** instead of listing numbered choices in plain chat prose.
+<!-- failed: agent wrote numbered options in chat despite bypane being active (2026-12-06); outcome: branching choices route to human-only ask gate; n=1 -->
+- **Reuse `--id <stable-id>` (or `id` in MCP)** when updating an existing surface so you refresh the tab in place instead of spawning duplicates.
+- **Skip `bypane`** for short 1–3 sentence answers, trivial yes/no questions, or routine command noise.
 
 ## Using MCP vs. CLI
 
-Prefer the `bypane_*` MCP tools when the `bypane` MCP server is attached;
-otherwise call the `bypane` CLI directly over shell (both speak to the exact
-same workspace socket).
+Prefer the `bypane_*` MCP tools whenever the `bypane` MCP server is attached
+(`bypane_present`, `bypane_ui`, `bypane_app`, `bypane_ask`, `bypane_append_log`,
+`bypane_list`, `bypane_state`, `bypane_close`, `bypane_snapshot`, `bypane_act`).
+Otherwise run the `bypane` CLI directly (prefix with `npx -y @bypane/cli` if not
+on `PATH`); both talk to the exact same workspace socket.
 
-### MCP tools (`bypane mcp`)
-
-- `bypane_present` — show or update `markdown`, `file`, `image`, `table`, `chart`, `log`, `ui`, or `app`
-- `bypane_ui` — compose a custom generative terminal UI tree (`root`, `state`, optional `wait: true` with human-gated `submit: true` button)
-- `bypane_app` — run arbitrary TypeScript/JavaScript `tui` SDK code in an isolated companion worker (`path` or inline `code`, live `state` streaming, optional `wait: true` with `ctx.submit`)
-- `bypane_append_log` — append lines to an existing `log` surface
-- `bypane_ask` — human-gated `select` | `multiselect` | `text` | `confirm` (blocks until submitted unless `wait: false`)
-- `bypane_list` — list open tabs and active surface
-- `bypane_state` — read checked tasks, human notes, selected rows, and `ask` answers
-- `bypane_close` — close a surface tab
-- `bypane_snapshot` / `bypane_act` — inspect live UI components or perform non-destructive actions (tab switch, scroll, filter, pre-highlight)
-
-### CLI commands
-
-If `bypane` is not on `PATH`, prefix commands with `npx -y @bypane/cli ...`.
+### Quick CLI recipes
 
 ```bash
-# Show Markdown, code with highlighted lines, PNG images, or binary QuickLook
-bypane show PLAN.md
-bypane show src/server.ts:40-85
+# Review docs, highlighted code ranges, screenshots, or binary files
+bypane show README.md --id readme
+bypane show src/server.ts:40-85 --id server
 bypane show screenshot.png --caption "After layout fix"
 bypane show report.pdf
 
-# Push inline Markdown with interactive checkboxes
+# Plan with interactive checkboxes
 bypane md --id plan --title "Rollout Plan" <<'EOF'
 # Rollout
 - [x] Run unit tests
@@ -85,18 +69,41 @@ bypane md --id plan --title "Rollout Plan" <<'EOF'
 - [ ] Tag release
 EOF
 
-# Pipe JSON array or CSV/TSV into a filterable, sortable table
+# Filterable, sortable table (JSON array, CSV, or TSV)
 cat benchmarks.json | bypane table --id bench --title "Benchmarks"
 
-# Render a braille chart
-bypane chart --id latency --title "Latency" --unit ms \
-  --series p50:14,12,13,11 --series p99:41,38,34,29
+# Braille chart & streaming log
+bypane chart --id latency --title "Latency" --unit ms --series p50:14,12,11 --series p99:41,38,29
+tail -n 100 app.log | bypane log --id app-log --title "App Log"
 
-# Present a human-gated decision (prints JSON answer when user submits)
+# Human-gated decision (blocks until user submits; prints JSON answer)
 bypane ask --id deploy --title "Deploy" --mode select \
   --prompt "Pick rollout channel" --option canary --option prod
 
-# Compose a generative interactive UI (sliders, timelines, reactive stats/charts)
+# Read checked tasks, human notes, selected rows, and UI/app state
+bypane state
+bypane state plan
+```
+
+## Declarative generative UI (`bypane_ui` / `bypane ui`)
+
+<!-- failed: SKILL.md omitted node/expression schemas so agents had to guess prop names on first use (2026-12-06); outcome: self-contained schema enables first-try valid UIs; n=1 -->
+
+Pass `{ id?, title, state?, root, wait?, preserveState? }` (`wait: true` blocks until the human presses a `submit: true` button).
+
+- **Layout:** `col { gap?, children }`, `row { gap?, children }`, `box { title?, child | children }`, `divider { label? }`
+- **Display:** `text { content, tone? }`, `badge { text, tone? }`, `stat { label, value, delta?, tone? }`, `markdown { content }`, `meter { label?, value, min, max, format?, tone? }`, `sparkline { label?, values }`, `chart { title?, unit?, min?, max?, series: [{ name, values: number[] | { points, expr }, color? }] }`, `canvas { ... }`, `table { columns, rows, bind? }`
+- **Controls (bind to `state[bind]`):**
+  - `slider { bind, label, min, max, step?, unit? }`
+  - `toggle { bind, label, description? }`
+  - `segmented { bind, label?, options }` (`string[]` or `{ value, label }[]`)
+  - `select { bind, label?, options }`, `checkboxes { bind, label?, options }`, `input { bind, label?, placeholder? }`
+  - `timeline { bind, mode?: "steps" | "gantt", unit?, min?, max?, items: [{ id, label, status?: "done"|"active"|"pending"|"error", start?, end?, meta?, detail? }] }`
+  - `button { action, label, variant?: "primary"|"default"|"danger", submit?: boolean, set?: Record }`
+- **Reactive `{{expr}}`:** Supports arithmetic, comparisons, ternaries (`a > 5 ? 'warn' : 'ok'`), `visible: "{{expr}}"`, helpers (`min`, `max`, `clamp`, `round`, `floor`, `ceil`, `abs`, `sqrt`, `pow`, `sin`, `cos`, `fixed`, `upper`, `lower`), formula series (`{ points: 24, expr }` with `i`, `t` in `0..1`, `n`), and selected timeline item fields `{{<bind>_item.label}}` / `.status` / `.start` / `.end` / `.detail`.
+- **Tones:** `default` | `heading` | `muted` | `primary` | `success` | `warn` | `danger` | `code` | `#rrggbb`.
+
+```bash
 bypane ui --id tuner --title "Rollout Tuner" --wait <<'EOF'
 {
   "state": { "replicas": 4, "canaryPct": 20, "region": "us-east", "autoRollback": true },
@@ -116,21 +123,55 @@ bypane ui --id tuner --title "Rollout Tuner" --wait <<'EOF'
   }
 }
 EOF
-
-# Run an arbitrary custom tui-sdk TypeScript app (or stream live state updates)
-bypane app examples/spring-studio.ts --id spring --title "Spring Studio"
-bypane app --id spring --state '{"stiffness":320,"damping":20}'
-
-# Read back human edits (checked tasks, notes, selected table rows, UI/app state)
-bypane state
-bypane state plan
 ```
 
-## Updating in place & reading feedback
+## Custom `tui-sdk` apps (`bypane_app` / `bypane app`)
 
-- Reuse `--id <stable-id>` (or `id` in MCP) when updating an existing plan,
-  table, chart, UI, or app so you refresh the same tab instead of spawning duplicates.
-- When the user highlights a Markdown/code fragment and adds a note (`n` → `Enter`),
-  clicks a `submit` button, or presses `s` in `bypane`, a compact `[bypane · <Title> (<kind>)]`
-  block with the active state or `Quote:` snippet is sent into your pane without duplicating
-  previously transmitted notes.
+<!-- failed: SKILL.md only showed a file path without the export/ctx/import contract for custom apps (2026-12-06); outcome: agents can author working tui-sdk apps directly via inline code or file path; n=1 -->
+
+Pass a `.ts`/`.js` `path` or inline `code` (plus optional `state` and `wait: true`).
+Modules run in an isolated Node 24 worker with `"tui"`, `"tui/*"`, and
+`"bypane/primitives"` resolved automatically from any path or inline source.
+
+- **Export contract:** `export default function (ctx) { return { view(frame), keys?(key, frame), fps?, hints?, captureKeys?, summary?, dispose? } }` (or named `export function view(frame, ctx)`).
+- **`ctx` API:** `id`, `title`, `state`, `setState(patch)`, `submit(action, patch?)`, `send(message, patch?)`, `toast(text, tone?)`, `redraw()`, `onState(fn)`.
+- **Key imports:**
+  - `"tui"`: `drawBox`, `drawShader`, `rgb`, `createCanvas`, `drawCanvas`, `createChart`, `drawSparkline`, `drawMeter`, `createSpring`, `createTransition`, `createMarkdown`, `Listbox`, `Table`, `Input`, `ScrollArea`, `split`, `inset`, `center`, `paint`, `text`, `truncate`, `wrap`, `matchesShortcut`.
+  - `"bypane/primitives"`: `Slider`, `Toggle`, `Segmented`, `Timeline`, `Button`.
+- **Live state streaming (zero restart):** Re-call `bypane_app({ id, state })` or `bypane app --id <id> --state '{...}'` without `path`/`code`; updates arrive in `ctx.onState(next)`.
+
+```ts
+import { drawShader, rgb, split } from "tui"
+import { Button, Slider } from "bypane/primitives"
+
+export default function (ctx) {
+  let gain = Number(ctx.state.gain ?? 50)
+  return {
+    fps: 30,
+    hints: ["←/→ tune", "Enter apply"],
+    summary: () => `gain=${gain}%`,
+    view(frame) {
+      const [stage, controls, actions] = split(frame.rect, "rows", [-1, 3, 1], 1)
+      drawShader(frame, stage, (x, y, t) => rgb(0.1, gain / 120, 0.4 + 0.2 * Math.sin(x * 0.1 - t)))
+      Slider.Root(
+        frame,
+        { id: "gain", label: "Gain", min: 0, max: 100, step: 5, unit: "%", value: gain, onValueChange: (v) => { gain = v; ctx.setState({ gain }) } },
+        (r) => Slider.Track(r, controls),
+      )
+      Button.Root(
+        frame,
+        { id: "apply", label: "Apply", variant: "primary", humanOnly: true, onPress: ({ source }) => { if (source !== "agent") ctx.submit("apply", { gain }) } },
+        (r) => Button.Trigger(r, actions),
+      )
+    },
+  }
+}
+```
+
+## Reading human feedback
+
+When the user drag-highlights a Markdown/code fragment and adds a note (`n` → `Enter`),
+clicks a `submit` button, or presses `s`, a compact `[bypane · <Title> (<kind>)]` block
+with `Quote:` / `File: path:start-end` / `State:` / `Submitted action:` / `Note:` lands
+directly in your chat input without duplicating already-transmitted notes. Treat it as
+direct user feedback on that exact fragment or state.

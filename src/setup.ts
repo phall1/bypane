@@ -5,6 +5,13 @@ import { delimiter, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { confirm, multiselect, select, spinner } from "tui/prompt"
 import { type BypaneConfig, loadConfig, saveConfig, type SplitDirection } from "./config.ts"
+import {
+  discoverMcpTargets,
+  installMcpTarget,
+  type McpCommandSpec,
+  type McpInstallResult,
+  removeMcpTarget,
+} from "./mcp-register.ts"
 import { canAutoDock, detectRexIdentity, detectTmuxWindow } from "./multiplexer.ts"
 import {
   BYPANE_SKILL_MD,
@@ -103,9 +110,7 @@ export function installBypanePermanently(overrideHome?: string): CliInstallResul
   }
 }
 
-function mcpCommandSpec(
-  cliAvailable: boolean,
-): { command: string; args: string[]; shell: string; viaNpx: boolean } {
+export function mcpCommandSpec(cliAvailable: boolean): McpCommandSpec {
   const isTs = import.meta.url.endsWith(".ts")
   if (cliAvailable) {
     return { command: "bypane", args: ["mcp"], shell: "bypane mcp", viaNpx: false }
@@ -135,6 +140,8 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   const out = options.writeOut ?? ((s: string) => process.stdout.write(s))
   const existingConfig = loadConfig(options.overrideHome)
   const targets = discoverSkillTargets(options.overrideHome)
+  const mcpTargets = discoverMcpTargets(options.overrideHome)
+  const detectedMcpTargets = mcpTargets.filter((t) => t.detected)
   const rex = detectRexIdentity()
   const tmux = detectTmuxWindow()
 
@@ -146,12 +153,16 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   else if (process.env.TERM === "xterm-kitty") envParts.push("Kitty graphics")
   const detectedHarnesses = targets.filter((t) => t.detected && t.id !== "project").map((t) => t.id)
   if (detectedHarnesses.length > 0) envParts.push(`skill dirs: ${detectedHarnesses.join(", ")}`)
+  if (detectedMcpTargets.length > 0) {
+    envParts.push(`MCP: ${detectedMcpTargets.map((t) => t.id).join(", ")}`)
+  }
 
   out("\n")
   out(`${styled(ANSI.accent + ANSI.bold, "◈ bypane setup")}\n`)
   out(`${styled(ANSI.dim, `  Detected: ${envParts.join(" · ")}`)}\n\n`)
 
   let chosenSkillIds: string[]
+  let chosenMcpIds: string[]
   let layoutChoice: string
   let showMcpSnippet: boolean
   let launchDemo = false
@@ -162,8 +173,9 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
     chosenSkillIds = wizardTargets
       .filter((t) => t.detected || t.id === "agents")
       .map((t) => t.id)
+    chosenMcpIds = detectedMcpTargets.map((t) => t.id)
     layoutChoice = `${existingConfig.splitDirection}:${existingConfig.splitRatio}`
-    showMcpSnippet = true
+    showMcpSnippet = chosenMcpIds.length === 0
   } else {
     const defaultSkills = wizardTargets.map((t) => t.id)
 
@@ -181,6 +193,36 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
       return
     }
     chosenSkillIds = [...pickedSkills]
+
+    if (detectedMcpTargets.length > 0) {
+      const pickedMcp = await multiselect({
+        theme: bypaneTheme,
+        message: "Register bypane MCP server in detected agents? (recommended so agents see bypane_* tools directly)",
+        items: detectedMcpTargets.map((t) => ({
+          value: t.id,
+          label: t.installed ? `${t.label} [registered]` : t.label,
+        })),
+        defaultValues: detectedMcpTargets.map((t) => t.id),
+      })
+      if (pickedMcp === null) {
+        process.stdout.write(`${styled(ANSI.dim, "Setup cancelled.")}\n`)
+        return
+      }
+      chosenMcpIds = [...pickedMcp]
+      showMcpSnippet = false
+    } else {
+      chosenMcpIds = []
+      const wantMcp = await confirm({
+        theme: bypaneTheme,
+        message: "Show manual MCP config snippet?",
+        defaultValue: true,
+      })
+      if (wantMcp === null) {
+        process.stdout.write(`${styled(ANSI.dim, "Setup cancelled.")}\n`)
+        return
+      }
+      showMcpSnippet = wantMcp
+    }
 
     const currentLayout = existingConfig.autoDock
       ? `${existingConfig.splitDirection}:${existingConfig.splitRatio}`
@@ -207,17 +249,6 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
       return
     }
     layoutChoice = pickedLayout
-
-    const wantMcp = await confirm({
-      theme: bypaneTheme,
-      message: "Show optional MCP config snippet? (CLI + skill works without MCP)",
-      defaultValue: true,
-    })
-    if (wantMcp === null) {
-      process.stdout.write(`${styled(ANSI.dim, "Setup cancelled.")}\n`)
-      return
-    }
-    showMcpSnippet = wantMcp
   }
 
   let nextConfig: BypaneConfig
@@ -253,6 +284,20 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
     installedPaths.push(installSkillTo(target.path))
   }
 
+  const cliAvailable =
+    installRes.status === "installed" ||
+    installRes.status === "already_installed" ||
+    isBypaneOnPath()
+  const mcp = mcpCommandSpec(cliAvailable)
+  const mcpResults: McpInstallResult[] = []
+
+  for (const id of chosenMcpIds) {
+    const target = mcpTargets.find((t) => t.id === id)
+    if (!target) continue
+    spin?.update(`Registering MCP server in ${target.id}…`)
+    mcpResults.push(installMcpTarget(target, mcp, options.overrideHome))
+  }
+
   spin?.stop("bypane configured")
 
   out("\n")
@@ -283,17 +328,22 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
     out(`  ${styled(ANSI.dim, "·")} No skill files installed (run \`bypane skill setup\` anytime)\n`)
   }
 
+  if (mcpResults.length > 0) {
+    for (const r of mcpResults) {
+      if (r.status === "failed") {
+        out(`  ${styled(ANSI.amber, "!")} MCP registration failed (${r.id}): ${r.error ?? "unknown error"}\n`)
+      } else {
+        out(`  ${styled(ANSI.green, "✓")} MCP ${r.status} (${r.id}): ${r.via}\n`)
+      }
+    }
+  }
+
   if (showMcpSnippet) {
-    const cliAvailable =
-      installRes.status === "installed" ||
-      installRes.status === "already_installed" ||
-      isBypaneOnPath()
-    const mcp = mcpCommandSpec(cliAvailable)
     out("\n")
-    out(`${styled(ANSI.bold, "Optional MCP registration:")}\n`)
-    out(`  ${styled(ANSI.dim, "# Claude Code")}\n`)
-    out(`  claude mcp add bypane -- ${mcp.shell}\n`)
-    out(`  ${styled(ANSI.dim, "# Generic JSON (Codex / OpenCode / Antigravity / Cursor)")}\n`)
+    out(`${styled(ANSI.bold, "MCP registration:")}\n`)
+    out(`  ${styled(ANSI.dim, "# Claude Code / Codex / Antigravity")}\n`)
+    out(`  bypane mcp setup\n`)
+    out(`  ${styled(ANSI.dim, "# Generic JSON")}\n`)
     out(
       `  ${JSON.stringify({ mcpServers: { bypane: { command: mcp.command, args: mcp.args } } })}\n`,
     )
@@ -346,9 +396,9 @@ export function runSkillSubcommand(
   }
 
   if (action === "setup" || action === "install") {
-    const requested = typeof flags.target === "string" ? flags.target : "agents"
+    const requested = typeof flags.target === "string" ? flags.target : "all"
     const list = requested === "all"
-      ? targets.filter((t) => t.id !== "project" && (t.detected || t.id === "agents"))
+      ? targets.filter((t) => t.id !== "project" && (t.detected || t.installed || t.id === "agents"))
       : targets.filter((t) => t.id === requested)
     if (list.length === 0) {
       process.stderr.write(`Unknown skill target "${requested}". Use: agents, claude, codex, project, or all.\n`)
@@ -382,5 +432,80 @@ export function runSkillSubcommand(
   }
 
   process.stderr.write("Usage: bypane skill <setup|show|status|remove> [--target agents|claude|codex|project|all] [--force]\n")
+  return 1
+}
+
+export function runMcpSubcommand(
+  sub: string,
+  flags: Record<string, string | boolean | string[]>,
+  overrideHome?: string,
+): number {
+  const targets = discoverMcpTargets(overrideHome)
+
+  if (sub === "status") {
+    process.stdout.write("bypane mcp status:\n")
+    for (const t of targets) {
+      const state = t.installed ? "registered" : t.detected ? "not registered" : "not detected"
+      process.stdout.write(`  ${t.id.padEnd(10)} ${state.padEnd(16)} ${t.configPath}\n`)
+    }
+    return 0
+  }
+
+  if (sub === "setup" || sub === "install") {
+    const requested = typeof flags.target === "string" ? flags.target : "all"
+    const list =
+      requested === "all"
+        ? targets.filter((t) => t.detected)
+        : targets.filter((t) => t.id === requested)
+    if (list.length === 0) {
+      if (requested === "all") {
+        process.stdout.write("No supported agent MCP configs detected (claude, codex, agy, opencode, cursor).\n")
+        return 0
+      }
+      process.stderr.write(
+        `Unknown MCP target "${requested}". Use: claude, codex, agy, opencode, cursor, or all.\n`,
+      )
+      return 1
+    }
+    const spec = mcpCommandSpec(isBypaneOnPath())
+    let failed = false
+    for (const t of list) {
+      const res = installMcpTarget(t, spec, overrideHome)
+      if (res.status === "failed") {
+        failed = true
+        process.stderr.write(`bypane mcp failed (${res.id}): ${res.error ?? "unknown error"}\n`)
+      } else {
+        process.stdout.write(`bypane mcp ${res.status} (${res.id}): ${res.via}\n`)
+      }
+    }
+    return failed ? 1 : 0
+  }
+
+  if (sub === "remove" || sub === "uninstall") {
+    const requested = typeof flags.target === "string" ? flags.target : "all"
+    const list =
+      requested === "all"
+        ? targets.filter((t) => t.installed)
+        : targets.filter((t) => t.id === requested)
+    if (list.length === 0) {
+      process.stdout.write("No registered bypane MCP entries found.\n")
+      return 0
+    }
+    let failed = false
+    for (const t of list) {
+      const res = removeMcpTarget(t, overrideHome)
+      if (res.status === "failed") {
+        failed = true
+        process.stderr.write(`bypane mcp remove failed (${res.id}): ${res.error ?? "unknown error"}\n`)
+      } else if (res.status === "removed") {
+        process.stdout.write(`Removed MCP (${res.id}): ${res.via}\n`)
+      }
+    }
+    return failed ? 1 : 0
+  }
+
+  process.stderr.write(
+    "Usage: bypane mcp [setup|status|remove] [--target claude|codex|agy|opencode|cursor|all]\n",
+  )
   return 1
 }

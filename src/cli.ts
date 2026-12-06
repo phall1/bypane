@@ -8,7 +8,7 @@ import { loadDemoSurfaces } from "./demo.ts"
 import { sendIpc, socketPathFor, startIpcServer } from "./ipc.ts"
 import { serveMcpStdio } from "./mcp.ts"
 import { detectCallerOrigin, resolveSessionKey } from "./multiplexer.ts"
-import { runSetupWizard, runSkillSubcommand } from "./setup.ts"
+import { runMcpSubcommand, runSetupWizard, runSkillSubcommand } from "./setup.ts"
 import { WorkspaceStore } from "./state.ts"
 import type {
   AskMode,
@@ -30,7 +30,7 @@ Usage:
   bypane [--session <id>] [--demo]               Start the live TUI pane
   bypane setup [--yes]                           Interactive setup wizard (skills, layout, MCP)
   bypane skill <setup|show|status|remove>        Manage the bypane agent skill
-  bypane mcp [--session <id>]                    Start stdio MCP server
+  bypane mcp [setup|status|remove] [--session]   Start stdio MCP server, or manage agent MCP registration
   bypane show <file[:start[-end]]> [flags]       Show Markdown, code, image, or binary QuickLook
   bypane md [text] [--title <t>] [--id <id>]     Show Markdown (arg or stdin)
   bypane table [file] [--title <t>] [--id <id>]  Show JSON/CSV/TSV table (file or stdin)
@@ -469,6 +469,12 @@ async function main(): Promise<void> {
   }
 
   if (parsed.command === "mcp") {
+    const sub = parsed.positionals[0]
+    if (sub) {
+      const code = runMcpSubcommand(sub, parsed.flags)
+      if (code !== 0) process.exit(code)
+      return
+    }
     serveMcpStdio(session)
     return
   }

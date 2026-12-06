@@ -36,7 +36,7 @@ Requires Node.js 24+.
 npx @bypane/cli setup
 ```
 
-The inline setup wizard installs `bypane` permanently on your `PATH`, adds the `bypane` skill to your agent folders (all pre-checked), lets you pick how `bypane` auto-splits in Rex or tmux, prints optional MCP config, and offers to launch a live demo pane.
+The inline setup wizard installs `bypane` permanently on your `PATH`, adds the `bypane` skill to your agent folders, registers the `bypane` MCP server in detected agents (Claude Code, Codex, Antigravity, OpenCode, Cursor), lets you pick how `bypane` auto-splits in Rex or tmux, and offers to launch a live demo pane.
 
 ### Option 2: Let your coding agent set it up
 
@@ -163,13 +163,14 @@ bypane app --id spring --state '{"stiffness":420,"damping":14}'
 # Read current tab state (checked items, notes, selected row, UI/app state)
 bypane state
 
-# Manage installed agent skill files
+# Manage installed agent skill files and MCP registrations
 bypane skill setup | status | show | remove
+bypane mcp setup | status | remove
 ```
 
-### MCP Server (Optional)
+### MCP Server
 
-Agents can use `bypane` via the installed skill and CLI alone, or connect over MCP (`bypane mcp` or `npx -y @bypane/cli mcp`) for structured tools:
+`bypane setup` (or `bypane mcp setup`) automatically registers `bypane mcp` in detected agents (Claude Code, Codex, Antigravity, OpenCode, Cursor) so `bypane_*` tools appear directly in the model's tool list on every turn:
 
 - `bypane_present`: create or update `markdown`, `file`, `image`, `table`, `chart`, `log`, `ui`, or `app` tabs
 - `bypane_ui`: compose a declarative generative UI tree with `{{expr}}` formulas and optional `wait: true` human submission

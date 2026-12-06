@@ -1,8 +1,22 @@
+import { readFileSync } from "node:fs"
 import { sendIpc } from "./ipc.ts"
 import { detectCallerOrigin } from "./multiplexer.ts"
 import type { IpcRequest, PresentAppInput, PresentAskInput, PresentInput, PresentUiInput, UiNode } from "./types.ts"
 
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+function readPackageVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      version?: string
+    }
+    return typeof pkg.version === "string" ? pkg.version : "0.2.0"
+  } catch {
+    return "0.2.0"
+  }
+}
+
+const SERVER_VERSION = readPackageVersion()
 
 interface McpToolDef {
   name: string
@@ -410,9 +424,9 @@ export function serveMcpStdio(session: string): void {
       reply(id, {
         protocolVersion: version,
         capabilities: { tools: {} },
-        serverInfo: { name: "bypane", title: "bypane", version: "0.1.0" },
+        serverInfo: { name: "bypane", title: "bypane", version: SERVER_VERSION },
         instructions:
-          "bypane is a visual companion terminal pane beside the user's chat. Use bypane_present for Markdown plans/checklists, files/images, tables, charts, or logs; bypane_ui to compose custom generative terminal UIs (sliders, toggles, segmented controls, interactive timelines, reactive meters/charts, and buttons); bypane_ask for human-only decisions; and bypane_state to read back interactive state and notes.",
+          "bypane is a companion terminal pane beside the user's chat (auto-splits in Rex/tmux). Proactively push to bypane instead of dumping walls of text or numbered choices into chat, then write a 1-3 sentence pointer in chat: use bypane_present for 3+ step plans/checklists (markdown), docs/READMEs/code ranges for drag-to-quote review (file/markdown), 3+ row comparisons (table), metrics (chart), screenshots/binaries (image/file), or logs; bypane_ask for multi-option choices or approvals (human-only gate); bypane_ui for interactive sliders/toggles/timelines/meters with {{expr}} formulas; bypane_app for arbitrary TypeScript/JavaScript tui-sdk apps in an isolated worker; and bypane_state to read back edits and notes. Reuse stable `id` values to update tabs in place.",
       })
     } else if (method === "ping") {
       reply(id, {})
