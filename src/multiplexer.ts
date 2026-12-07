@@ -10,7 +10,46 @@ export interface RexIdentity {
   blockId?: string
 }
 
+export interface HerdrIdentity {
+  workspaceId?: string
+  tabId?: string
+  paneId?: string
+}
+
 let cachedRex: RexIdentity | null | undefined
+
+export function detectHerdrIdentity(): HerdrIdentity | null {
+  if (process.env.HERDR_ENV !== "1" && !process.env.HERDR_PANE_ID) {
+    return null
+  }
+  const workspaceId = process.env.HERDR_WORKSPACE_ID || undefined
+  const tabId = process.env.HERDR_TAB_ID || undefined
+  const paneId = process.env.HERDR_PANE_ID || undefined
+  if (paneId || tabId) {
+    return { workspaceId, tabId, paneId }
+  }
+  try {
+    const out = execFileSync("herdr", ["pane", "current", "--current"], {
+      encoding: "utf8",
+      timeout: 1500,
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+    const parsed = JSON.parse(out) as {
+      result?: { pane?: { workspace_id?: string; tab_id?: string; pane_id?: string } }
+    }
+    const p = parsed.result?.pane
+    if (p?.pane_id || p?.tab_id) {
+      return { workspaceId: p.workspace_id, tabId: p.tab_id, paneId: p.pane_id }
+    }
+  } catch {
+    // Ignore if herdr server is unreachable.
+  }
+  return null
+}
+
+function shellQuote(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`
+}
 
 export function detectRexIdentity(): RexIdentity | null {
   if (cachedRex !== undefined) return cachedRex
@@ -73,13 +112,18 @@ function sanitizeKey(raw: string): string {
 /**
  * Resolves the workspace session key in priority order:
  * 1. explicit `--session` or `BYPANE_SESSION`
- * 2. current Rex window (`rex whoami --json` -> `window_id`)
- * 3. current tmux window (`session_id:window_id`)
- * 4. stable short hash of `$PWD`
+ * 2. current Herdr tab (`HERDR_TAB_ID` / `HERDR_PANE_ID`)
+ * 3. current Rex window (`rex whoami --json` -> `window_id`)
+ * 4. current tmux window (`session_id:window_id`)
+ * 5. stable short hash of `$PWD`
  */
 export function resolveSessionKey(explicit?: string): string {
   const chosen = explicit || process.env.BYPANE_SESSION
   if (chosen) return sanitizeKey(chosen)
+
+  const herdr = detectHerdrIdentity()
+  if (herdr?.tabId) return `herdr-${sanitizeKey(herdr.tabId)}`
+  if (herdr?.paneId) return `herdr-${sanitizeKey(herdr.paneId)}`
 
   const rex = detectRexIdentity()
   if (rex?.windowId) return `rex-${sanitizeKey(rex.windowId)}`
@@ -93,6 +137,15 @@ export function resolveSessionKey(explicit?: string): string {
 }
 
 export function detectCallerOrigin(label?: string): SurfaceOrigin {
+  const herdr = detectHerdrIdentity()
+  if (herdr?.paneId) {
+    return {
+      mux: "herdr",
+      paneId: herdr.paneId,
+      label,
+      cwd: process.cwd(),
+    }
+  }
   const rex = detectRexIdentity()
   if (rex?.blockId) {
     return {
@@ -134,15 +187,81 @@ function selfLaunchArgs(session: string): { cmd: string; args: string[] } {
 }
 
 export function canAutoDock(): boolean {
-  return Boolean(process.env.REX_BLOCK || process.env.REX_SERVER || process.env.TMUX)
+  return Boolean(
+    process.env.HERDR_ENV === "1" ||
+      process.env.HERDR_PANE_ID ||
+      process.env.REX_BLOCK ||
+      process.env.REX_SERVER ||
+      process.env.TMUX,
+  )
 }
 
 /**
- * Auto-splits a companion pane in Rex or tmux without stealing focus from the agent pane.
+ * Auto-splits a companion pane in Herdr, Rex, or tmux without stealing focus from the agent pane.
  */
-export function autoDockPane(session: string): { ok: boolean; via?: "rex" | "tmux"; error?: string } {
+export function autoDockPane(
+  session: string,
+): { ok: boolean; via?: "herdr" | "rex" | "tmux"; error?: string } {
   const cfg = loadConfig()
   const launch = selfLaunchArgs(session)
+
+  if (process.env.HERDR_ENV === "1" || process.env.HERDR_PANE_ID) {
+    try {
+      const direction = cfg.splitDirection === "below" || cfg.splitDirection === "above" ? "down" : "right"
+      // Herdr `--ratio` sizes the existing pane; convert bypane's splitRatio (companion %) to the caller's share.
+      const callerRatio = Math.max(0.15, Math.min(0.85, (100 - cfg.splitRatio) / 100))
+      const targetFlags = process.env.HERDR_PANE_ID
+        ? ["--pane", process.env.HERDR_PANE_ID]
+        : ["--current"]
+      const splitOut = execFileSync(
+        "herdr",
+        [
+          "pane",
+          "split",
+          ...targetFlags,
+          "--direction",
+          direction,
+          "--ratio",
+          callerRatio.toFixed(2),
+          "--cwd",
+          process.cwd(),
+          "--env",
+          `BYPANE_SESSION=${session}`,
+          "--no-focus",
+        ],
+        {
+          encoding: "utf8",
+          timeout: 4000,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      )
+      const parsed = JSON.parse(splitOut) as {
+        result?: { pane?: { pane_id?: string } }
+      }
+      const newPaneId = parsed.result?.pane?.pane_id
+      if (!newPaneId) {
+        return { ok: false, error: "herdr pane split did not return a pane_id" }
+      }
+      try {
+        execFileSync("herdr", ["pane", "rename", newPaneId, "bypane"], {
+          encoding: "utf8",
+          timeout: 2000,
+          stdio: ["ignore", "pipe", "ignore"],
+        })
+      } catch {
+        // Rename is best-effort.
+      }
+      const execCmd = `exec ${shellQuote(launch.cmd)} ${launch.args.map(shellQuote).join(" ")}`
+      execFileSync("herdr", ["pane", "run", newPaneId, execCmd], {
+        encoding: "utf8",
+        timeout: 4000,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      return { ok: true, via: "herdr" }
+    } catch (err) {
+      return { ok: false, error: `herdr pane split failed: ${(err as Error).message}` }
+    }
+  }
 
   if (process.env.REX_BLOCK || process.env.REX_SERVER) {
     try {
@@ -194,7 +313,7 @@ export function autoDockPane(session: string): { ok: boolean; via?: "rex" | "tmu
     }
   }
 
-  return { ok: false, error: "Not inside Rex or tmux; start `bypane` in another split." }
+  return { ok: false, error: "Not inside Herdr, Rex, or tmux; start `bypane` in another split." }
 }
 
 /**
@@ -245,6 +364,21 @@ export function sendToOriginPane(
   // End with a blank line so consecutive push-backs never glue onto the previous line in chat composers.
   const payload = text.endsWith("\n") ? text : `${text}\n\n`
 
+  if (mux === "herdr" && paneId) {
+    try {
+      // Normalize CRLF -> LF so we never send raw CR (Enter) into raw-mode agent composers.
+      const herdrPayload = payload.replace(/\r\n/g, "\n")
+      execFileSync("herdr", ["pane", "send-text", paneId, herdrPayload], {
+        encoding: "utf8",
+        timeout: 3000,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      return { ok: true, via: `herdr send (${paneId})` }
+    } catch (err) {
+      return { ok: false, via: "herdr send", error: (err as Error).message }
+    }
+  }
+
   if (mux === "rex" && paneId) {
     try {
       execFileSync("rex", ["send", "-b", paneId, payload], {
@@ -275,11 +409,53 @@ export function sendToOriginPane(
 }
 
 /**
- * Jumps focus back to the originating Rex/tmux pane.
+ * Jumps focus back to the originating Herdr/Rex/tmux pane.
  */
 export function focusOriginPane(
   origin: SurfaceOrigin | undefined,
 ): { ok: boolean; via: string; error?: string } {
+  if (origin?.mux === "herdr" && origin.paneId) {
+    try {
+      execFileSync("herdr", ["agent", "focus", origin.paneId], {
+        encoding: "utf8",
+        timeout: 2500,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      return { ok: true, via: "herdr agent focus" }
+    } catch {
+      // Originating pane may be a plain shell (not a recognized agent); locate via directional neighbor.
+    }
+    const selfFlags = process.env.HERDR_PANE_ID
+      ? ["--pane", process.env.HERDR_PANE_ID]
+      : ["--current"]
+    for (const dir of ["left", "up", "right", "down"] as const) {
+      try {
+        const out = execFileSync(
+          "herdr",
+          ["pane", "neighbor", ...selfFlags, "--direction", dir],
+          {
+            encoding: "utf8",
+            timeout: 1500,
+            stdio: ["ignore", "pipe", "ignore"],
+          },
+        )
+        const parsed = JSON.parse(out) as {
+          result?: { neighbor?: { neighbor_pane_id?: string | null } }
+        }
+        if (parsed.result?.neighbor?.neighbor_pane_id === origin.paneId) {
+          execFileSync("herdr", ["pane", "focus", ...selfFlags, "--direction", dir], {
+            encoding: "utf8",
+            timeout: 2000,
+            stdio: ["ignore", "pipe", "pipe"],
+          })
+          return { ok: true, via: `herdr pane focus (${dir})` }
+        }
+      } catch {
+        // Continue checking remaining directions.
+      }
+    }
+    return { ok: false, via: "herdr focus", error: `Could not locate pane ${origin.paneId}` }
+  }
   if (origin?.mux === "rex" && origin.paneId) {
     try {
       execFileSync("rex", ["focus", origin.paneId], {

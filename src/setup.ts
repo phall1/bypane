@@ -12,7 +12,7 @@ import {
   type McpInstallResult,
   removeMcpTarget,
 } from "./mcp-register.ts"
-import { canAutoDock, detectRexIdentity, detectTmuxWindow } from "./multiplexer.ts"
+import { canAutoDock, detectHerdrIdentity, detectRexIdentity, detectTmuxWindow } from "./multiplexer.ts"
 import {
   BYPANE_SKILL_MD,
   discoverSkillTargets,
@@ -142,11 +142,13 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   const targets = discoverSkillTargets(options.overrideHome)
   const mcpTargets = discoverMcpTargets(options.overrideHome)
   const detectedMcpTargets = mcpTargets.filter((t) => t.detected)
+  const herdr = detectHerdrIdentity()
   const rex = detectRexIdentity()
   const tmux = detectTmuxWindow()
 
   const envParts: string[] = []
-  if (rex) envParts.push("Rex")
+  if (herdr) envParts.push("Herdr")
+  else if (rex) envParts.push("Rex")
   else if (tmux) envParts.push("tmux")
   else envParts.push("standalone terminal")
   if (process.env.TERM === "xterm-ghostty") envParts.push("Ghostty graphics")
@@ -364,7 +366,7 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   } else {
     out("\n")
     out(
-      `${styled(ANSI.dim, "Next: run `bypane --demo` (or `bypane demo` inside Rex/tmux) to see all surfaces live.")}\n`,
+      `${styled(ANSI.dim, "Next: run `bypane --demo` (or `bypane demo` inside Rex/Herdr/tmux) to see all surfaces live.")}\n`,
     )
   }
 }

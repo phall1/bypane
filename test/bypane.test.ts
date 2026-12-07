@@ -13,6 +13,7 @@ import { evalExpr, evalNumber, evalSeriesValues, interpolateText } from "../src/
 import { sendIpc, startIpcServer } from "../src/ipc.ts"
 import { handleMcpToolCall } from "../src/mcp.ts"
 import { discoverMcpTargets, removeMcpTarget } from "../src/mcp-register.ts"
+import { canAutoDock, detectCallerOrigin, detectHerdrIdentity, resolveSessionKey } from "../src/multiplexer.ts"
 import { decodePng, isPngBuffer } from "../src/png.ts"
 import { runSetupWizard } from "../src/setup.ts"
 import { BYPANE_SKILL_MD, discoverSkillTargets, installSkillTo, removeSkillFrom } from "../src/skill.ts"
@@ -1099,4 +1100,46 @@ test("bypane setup automatically registers and cleanly removes MCP across Claude
     rmSync(fakeHome, { recursive: true, force: true })
   }
 })
+
+test("Herdr native detection resolves tab-scoped session, caller origin, auto-dock, and header badge", () => {
+  const prevEnv = {
+    BYPANE_SESSION: process.env.BYPANE_SESSION,
+    HERDR_ENV: process.env.HERDR_ENV,
+    HERDR_WORKSPACE_ID: process.env.HERDR_WORKSPACE_ID,
+    HERDR_TAB_ID: process.env.HERDR_TAB_ID,
+    HERDR_PANE_ID: process.env.HERDR_PANE_ID,
+  }
+  try {
+    delete process.env.BYPANE_SESSION
+    process.env.HERDR_ENV = "1"
+    process.env.HERDR_WORKSPACE_ID = "w2"
+    process.env.HERDR_TAB_ID = "w2:t3"
+    process.env.HERDR_PANE_ID = "w2:p5"
+
+    const id = detectHerdrIdentity()
+    assert.deepEqual(id, { workspaceId: "w2", tabId: "w2:t3", paneId: "w2:p5" })
+    assert.equal(canAutoDock(), true)
+
+    const session = resolveSessionKey()
+    assert.equal(session, "herdr-w2_t3")
+
+    const origin = detectCallerOrigin("agent")
+    assert.equal(origin.mux, "herdr")
+    assert.equal(origin.paneId, "w2:p5")
+    assert.equal(origin.label, "agent")
+
+    const store = new WorkspaceStore(session)
+    store.present({ kind: "markdown", title: "Plan", content: "# Hello Herdr", origin })
+    const ui = createBypaneUi(store, "/tmp/herdr-test.sock")
+    const app = createTestApp({ view: ui.view, keys: ui.keys, columns: 80, rows: 20, theme: bypaneTheme })
+    const header = app.screen()[0] ?? ""
+    assert.ok(header.includes("agent · herdr"), `Expected 'agent · herdr' badge in header, got: ${header}`)
+  } finally {
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+})
+
 
