@@ -53,11 +53,10 @@ function shellQuote(arg: string): string {
 }
 
 export function detectRexIdentity(): RexIdentity | null {
-  if (cachedRex !== undefined) return cachedRex
   if (!process.env.REX_BLOCK && !process.env.REX_SERVER) {
-    cachedRex = null
     return null
   }
+  if (cachedRex !== undefined) return cachedRex
   try {
     const out = execFileSync("rex", ["whoami", "--json"], {
       encoding: "utf8",
@@ -224,11 +223,10 @@ function writeTitle(ttyPath: string, title: string): void {
  * previous title. Falls back to the focused terminal of the front window.
  */
 export function detectGhosttyIdentity(): GhosttyIdentity | null {
-  if (cachedGhostty !== undefined) return cachedGhostty
   if (!isGhosttyHost()) {
-    cachedGhostty = null
     return null
   }
+  if (cachedGhostty !== undefined) return cachedGhostty
 
   const tty = process.env.BYPANE_GHOSTTY_TTY || findControllingTty()
   if (tty) {
