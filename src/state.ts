@@ -1,7 +1,10 @@
 import { readFileSync, statSync } from "node:fs"
 import { basename, extname, resolve } from "node:path"
+import { type ActivityEvent, aggregateActivity } from "./activity.ts"
+import { describeActivitySelection } from "./activity-surface.ts"
 import { decodePng, isPngBuffer } from "./png.ts"
 import type {
+  ActivitySurface,
   AppSurface,
   AskAnswer,
   AskOption,
@@ -12,6 +15,7 @@ import type {
   ImageSurface,
   LogSurface,
   MarkdownSurface,
+  PresentActivityInput,
   PresentAppInput,
   PresentAskInput,
   PresentChartInput,
@@ -24,6 +28,7 @@ import type {
   PresentUiInput,
   Surface,
   SurfaceNote,
+  SurfaceOrigin,
   SurfaceSummary,
   TableColumnDef,
   TableSurface,
@@ -343,6 +348,9 @@ export class WorkspaceStore {
       case "app":
         surface = this.buildApp(id, input, existing, existingNotes, createdAt, now)
         break
+      case "activity":
+        surface = this.buildActivity(id, input, existing, existingNotes, createdAt, now)
+        break
     }
 
     const idx = this.surfaces.findIndex((s) => s.id === id)
@@ -377,6 +385,53 @@ export class WorkspaceStore {
     if (this.activeId !== existing.id) existing.unread = true
     this.notify()
     return existing
+  }
+
+  ingestActivity(
+    events: ActivityEvent[],
+    options: {
+      surfaceId?: string
+      title?: string
+      origin?: SurfaceOrigin
+      focus?: boolean
+      replace?: boolean
+    } = {},
+  ): ActivitySurface {
+    const id = options.surfaceId || "activity"
+    const existing = this.get(id)
+    const shouldFocus = options.focus ?? (this.surfaces.length === 0)
+    const surface = this.present({
+      id,
+      kind: "activity",
+      title: options.title || (existing?.kind === "activity" ? existing.title : "Activity"),
+      events,
+      append: !options.replace,
+      origin: options.origin ?? existing?.origin,
+      focus: shouldFocus,
+    })
+    return surface as ActivitySurface
+  }
+
+  activityInfo(): { hooksActive: boolean; harnesses: string[]; activityMode: "hooks" | "agent"; eventCount: number } {
+    const harnesses = new Set<string>()
+    let hooksActive = false
+    let eventCount = 0
+    for (const s of this.surfaces) {
+      if (s.kind !== "activity") continue
+      eventCount += s.events.length
+      for (const ev of s.events) {
+        if (ev.source === "hook") {
+          hooksActive = true
+          if (ev.harness) harnesses.add(ev.harness)
+        }
+      }
+    }
+    return {
+      hooksActive,
+      harnesses: [...harnesses],
+      activityMode: hooksActive ? "hooks" : "agent",
+      eventCount,
+    }
   }
 
   updateChecklist(surfaceId: string, checkedValues: readonly string[]): boolean {
@@ -1028,6 +1083,49 @@ export class WorkspaceStore {
     }
   }
 
+  private buildActivity(
+    id: string,
+    input: PresentActivityInput,
+    existing: Surface | undefined,
+    notes: Surface["notes"],
+    createdAt: number,
+    now: number,
+  ): ActivitySurface {
+    const prev = existing && existing.kind === "activity" ? existing : undefined
+    const incoming = Array.isArray(input.events) ? input.events : []
+    let combined: ActivityEvent[]
+    if (input.append && prev) {
+      const seen = new Set(prev.events.map((e) => e.id))
+      combined = [...prev.events]
+      for (const ev of incoming) {
+        if (!seen.has(ev.id)) {
+          seen.add(ev.id)
+          combined.push(ev)
+        }
+      }
+    } else {
+      combined = [...incoming]
+    }
+    const bounded = combined.length > 1500 ? combined.slice(-1500) : combined
+
+    return {
+      id,
+      kind: "activity",
+      title: input.title || prev?.title || "Activity",
+      events: bounded,
+      viewMode: input.viewMode ?? prev?.viewMode ?? "milestones",
+      filter: prev?.filter ?? "",
+      highlightedId: prev?.highlightedId ?? "",
+      expandedIds: prev?.expandedIds ? [...prev.expandedIds] : [],
+      stickToEnd: prev?.stickToEnd ?? true,
+      origin: input.origin ?? prev?.origin,
+      notes,
+      unread: false,
+      createdAt,
+      updatedAt: now,
+    }
+  }
+
   listSummaries(): SurfaceSummary[] {
     return this.surfaces.map((s) => ({
       id: s.id,
@@ -1049,7 +1147,12 @@ export class WorkspaceStore {
                 : s.submission.status !== "idle"
                   ? s.submission.status
                   : s.runtimeStatus
-              : undefined,
+              : s.kind === "activity"
+                ? (() => {
+                    const stats = aggregateActivity(s.events).stats
+                    return stats.running > 0 ? "running" : stats.errors > 0 ? "error" : undefined
+                  })()
+                : undefined,
     }))
   }
 
@@ -1094,6 +1197,41 @@ export class WorkspaceStore {
         updatedAt: surface.updatedAt,
       }
     }
+    if (surface.kind === "activity") {
+      const agg = aggregateActivity(surface.events)
+      return {
+        id: surface.id,
+        kind: surface.kind,
+        title: surface.title,
+        viewMode: surface.viewMode,
+        filter: surface.filter,
+        highlightedId: surface.highlightedId,
+        highlighted: describeActivitySelection(surface),
+        stats: agg.stats,
+        activityMode: agg.stats.hooksActive ? "hooks" : "agent",
+        recentMilestones: agg.rows
+          .filter((r) => r.rowType !== "phase")
+          .slice(-12)
+          .map((r) => ({
+            id: r.id,
+            phase: r.phase,
+            kind: r.kind,
+            status: r.status,
+            title: r.title,
+            artifacts: r.artifacts.map((a) => a.label),
+          })),
+        filesTouched: agg.files.slice(0, 20).map((f) => ({
+          path: f.displayPath,
+          action: f.action,
+          edits: f.edits,
+          added: f.added,
+          removed: f.removed,
+        })),
+        notes: surface.notes,
+        origin: surface.origin,
+        updatedAt: surface.updatedAt,
+      }
+    }
     return { ...surface }
   }
 
@@ -1104,9 +1242,13 @@ export class WorkspaceStore {
       return this.serializeSurface(s)
     }
     const active = this.activeSurface()
+    const act = this.activityInfo()
     return {
       session: this.session,
       activeId: this.activeId,
+      activityMode: act.activityMode,
+      hooksActive: act.hooksActive,
+      hookHarnesses: act.harnesses,
       surfaces: this.listSummaries(),
       active: active ? this.serializeSurface(active) : null,
     }
@@ -1199,6 +1341,9 @@ export function captureNoteContext(surface: Surface): string | undefined {
     return surface.answer.status === "submitted"
       ? `answer=${JSON.stringify(surface.answer.value)}`
       : undefined
+  }
+  if (surface.kind === "activity") {
+    return describeActivitySelection(surface)
   }
   return undefined
 }
@@ -1304,6 +1449,16 @@ export function formatFeedbackSummary(surface: Surface, options?: FeedbackFormat
     ) {
       lines.push(`Submitted action: ${surface.submission.action}`)
     }
+  } else if (surface.kind === "activity") {
+    const selected = describeActivitySelection(surface)
+    if (selected) {
+      lines.push(`Selected step: ${selected}`)
+    }
+    const stats = aggregateActivity(surface.events).stats
+    lines.push(
+      `Summary: ${stats.milestones} milestones, ${stats.filesEdited} files edited (+${stats.added} -${stats.removed}), mode=${stats.hooksActive ? "hooks" : "agent"}`,
+    )
+    if (surface.filter) lines.push(`Filter: "${surface.filter}"`)
   }
 
   if (singleNote) {

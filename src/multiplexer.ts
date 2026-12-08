@@ -325,7 +325,7 @@ function sanitizeKey(raw: string): string {
  * 5. current Ghostty tab (AppleScript, macOS)
  * 6. stable short hash of `$PWD`
  */
-export function resolveSessionKey(explicit?: string): string {
+export function resolveSessionKey(explicit?: string, fallbackCwd?: string): string {
   const chosen = explicit || process.env.BYPANE_SESSION
   if (chosen) return sanitizeKey(chosen)
 
@@ -343,7 +343,7 @@ export function resolveSessionKey(explicit?: string): string {
   const ghostty = detectGhosttyIdentity()
   if (ghostty?.tabId) return `ghostty-${sanitizeKey(ghostty.tabId)}`
 
-  const cwdHash = createHash("sha256").update(process.cwd()).digest("hex").slice(0, 12)
+  const cwdHash = createHash("sha256").update(fallbackCwd || process.cwd()).digest("hex").slice(0, 12)
   return `cwd-${cwdHash}`
 }
 

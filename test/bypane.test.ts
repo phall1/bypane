@@ -7,9 +7,23 @@ import { createTestApp } from "tui"
 import { createAgent } from "tui/agent"
 import { selectPrompt } from "tui/prompt"
 import { createIpcHandler } from "../src/cli.ts"
+import {
+  activityAutoOpenedPathFor,
+  activitySpoolPathFor,
+  aggregateActivity,
+  clearActivityAutoOpen,
+  createDemoActivityEvents,
+  readActivitySpool,
+} from "../src/activity.ts"
 import { loadConfig, saveConfig } from "../src/config.ts"
 import { createDemoPng, loadDemoSurfaces } from "../src/demo.ts"
 import { evalExpr, evalNumber, evalSeriesValues, interpolateText } from "../src/expr.ts"
+import {
+  discoverHookTargets,
+  ingestHookPayload,
+  parseHarnessHookPayload,
+  removeHookTarget,
+} from "../src/hooks.ts"
 import { sendIpc, startIpcServer } from "../src/ipc.ts"
 import { handleMcpToolCall } from "../src/mcp.ts"
 import { discoverMcpTargets, removeMcpTarget } from "../src/mcp-register.ts"
@@ -25,13 +39,14 @@ import {
   setGhosttyScriptRunner,
 } from "../src/multiplexer.ts"
 import { decodePng, isPngBuffer } from "../src/png.ts"
-import { runSetupWizard } from "../src/setup.ts"
+import { runHooksSubcommand, runSetupWizard } from "../src/setup.ts"
 import { BYPANE_SKILL_MD, discoverSkillTargets, installSkillTo, removeSkillFrom } from "../src/skill.ts"
 import { WorkspaceStore } from "../src/state.ts"
 import { bypaneTheme, createBypaneUi } from "../src/ui.ts"
 
-// Keep tests hermetic when run inside a real Ghostty: never probe or split the developer's terminal.
+// Keep tests hermetic when run inside a real Ghostty or Rex: never probe or split the developer's terminal.
 process.env.BYPANE_GHOSTTY = "0"
+process.env.BYPANE_ACTIVITY_AUTODOCK = "0"
 
 test("PNG pure-TS decoder roundtrips generated demo PNG and renders via Kitty and half-blocks", () => {
   const png = createDemoPng(32, 20)
@@ -409,7 +424,7 @@ test("Skill repo file matches embedded SKILL.md, installs/removes safely, and se
     assert.equal(existsSync(agents.path), true)
 
     // Save custom layout config and verify roundtrip
-    saveConfig({ autoDock: true, splitDirection: "below", splitRatio: 38 }, fakeHome)
+    saveConfig({ autoDock: true, activityAutoDock: true, splitDirection: "below", splitRatio: 38 }, fakeHome)
     const updatedCfg = loadConfig(fakeHome)
     assert.equal(updatedCfg.splitDirection, "below")
     assert.equal(updatedCfg.splitRatio, 38)
@@ -1234,6 +1249,510 @@ test("Ghostty native detection probes the caller surface, scopes session per tab
     for (const [k, v] of Object.entries(prevEnv)) {
       if (v === undefined) delete process.env[k]
       else process.env[k] = v
+    }
+  }
+})
+
+test("Activity aggregator folds bursts, deduplicates edits, infers phases, branches subagents, and suppresses hook/agent duplicates", () => {
+  const cwd = process.cwd()
+  const base = createDemoActivityEvents(cwd)
+  // Add a redundant agent-pushed edit matching a hook edit within 5s (should be deduplicated)
+  // plus an agent-pushed semantic note (should be preserved!).
+  const events = [
+    ...base,
+    {
+      id: "dup-agent-edit",
+      ts: base[4]!.ts + 500,
+      source: "agent" as const,
+      harness: "agent",
+      kind: "edit" as const,
+      title: "Edit src/multiplexer.ts",
+      path: base[4]!.path,
+      added: 34,
+      removed: 8,
+      cwd,
+    },
+  ]
+
+  const agg = aggregateActivity(events)
+  assert.equal(agg.stats.hooksActive, true)
+  assert.deepEqual(agg.stats.harnesses, ["claude"])
+  assert.equal(agg.stats.running, 0)
+  assert.equal(agg.stats.filesEdited, 5)
+  assert.equal(agg.stats.subagents, 1)
+  assert.equal(agg.stats.testsFailed, 1)
+  assert.equal(agg.stats.testsPassed, 1)
+
+  // Verify auto-inferred phase progression: Explore -> Build -> Verify -> Fix -> Verify -> Ship
+  const phases = agg.rows.filter((r) => r.rowType === "phase").map((r) => r.phase)
+  assert.deepEqual(phases, ["Explore", "Build", "Verify", "Fix", "Verify", "Ship"])
+
+  // Verify the 6 consecutive Edit calls folded into one 5-file group with multiplexer.ts coalesced (x2).
+  const editGroup = agg.rows.find((r) => r.title === "Updated 5 files")
+  assert.ok(editGroup)
+  assert.equal(editGroup.collapsible, true)
+  assert.equal(editGroup.children.length, 5)
+  const muxChild = editGroup.children.find((c) => c.displayPath === "src/multiplexer.ts")
+  assert.ok(muxChild)
+  assert.equal(muxChild.count, 2)
+  assert.equal(muxChild.added, 48)
+  assert.equal(muxChild.removed, 12)
+  // Non-lockfile chips are ordered ahead of lockfiles.
+  assert.equal(editGroup.artifacts[0]?.label, "multiplexer.ts +48 -12")
+  assert.equal(editGroup.artifacts[editGroup.artifacts.length - 1]?.label, "package-lock.json +2 -2")
+
+  // Subagent opened lane 1, ran child work on lane 1, and merged cleanly.
+  const subStart = agg.rows.find((r) => r.rowType === "branch_start")
+  const subWork = agg.rows.find((r) => r.lane === 1 && r.rowType === "group")
+  const subEnd = agg.rows.find((r) => r.rowType === "branch_end")
+  assert.ok(subStart && subWork && subEnd)
+  assert.equal(subStart.lane, 1)
+  assert.equal(subEnd.lane, 1)
+
+  // Files view puts edited non-lockfiles first by change magnitude, followed by read-only files.
+  assert.equal(agg.files[0]?.displayPath, "src/multiplexer.ts")
+  assert.equal(agg.files[0]?.edits, 3)
+  assert.equal(agg.files[0]?.added, 54)
+})
+
+test("Activity TUI expands folded groups, opens files on Enter, switches Milestones/Files/All, filters, and quotes steps", () => {
+  const cwd = process.cwd()
+  const store = new WorkspaceStore("test-activity-ui")
+  store.present({
+    id: "activity",
+    kind: "activity",
+    title: "Activity",
+    events: createDemoActivityEvents(cwd),
+    origin: { mux: "rex", paneId: "block:act-origin", label: "claude", cwd },
+    focus: true,
+  })
+
+  const sent: string[] = []
+  const ui = createBypaneUi(store, "/tmp/test-act.sock", {
+    onSendFeedback: (_s, summary) => {
+      sent.push(summary)
+      return { ok: true, via: "mock-rex" }
+    },
+  })
+  const app = createTestApp({ columns: 86, rows: 28, mouse: true, theme: bypaneTheme, view: ui.view, keys: ui.keys })
+
+  const initial = app.screen().join("\n")
+  assert.ok(initial.includes("Milestones"))
+  assert.ok(initial.includes("hooks · claude"))
+  assert.ok(initial.includes("Updated 5 files +94 -21"))
+  assert.ok(initial.includes("├─╮"))
+  assert.ok(initial.includes("├─╯"))
+  assert.ok(initial.includes("[1 of 20 failed]"))
+  assert.ok(initial.includes("[20/20 passed]"))
+
+  // Navigate up to "Updated 5 files", expand with Space, move to first child (src/multiplexer.ts), open with Enter.
+  for (let i = 0; i < 7; i++) app.press("up")
+  app.press("space")
+  const expanded = app.screen().join("\n")
+  assert.ok(expanded.includes("├─ src/multiplexer.ts"))
+  assert.ok(expanded.includes("└─ package-lock.json"))
+
+  app.press("down")
+  app.press("enter")
+  const activeAfterOpen = store.activeSurface()
+  assert.ok(activeAfterOpen && activeAfterOpen.kind === "file")
+  assert.equal(activeAfterOpen.title, "multiplexer.ts")
+
+  // Switch back to Activity tab with '1', press 'v' -> Files view, press 'v' -> All view.
+  app.press("1")
+  app.press("v")
+  const filesScreen = app.screen().join("\n")
+  assert.ok(filesScreen.includes("M src/multiplexer.ts"))
+  assert.ok(filesScreen.includes("+54 -14"))
+
+  app.press("v")
+  const allScreen = app.screen().join("\n")
+  assert.ok(allScreen.includes("Read src/multiplexer.ts"))
+
+  // Switch back to Milestones, filter with '/', then quote-comment highlighted step with Ctrl+E.
+  app.press("v")
+  app.press("/")
+  app.type("failed")
+  app.press("enter")
+  const filtered = app.screen().join("\n")
+  assert.ok(filtered.includes("1 of 20 failed"))
+  assert.ok(!filtered.includes("Updated 5 files"))
+
+  app.press("ctrl+e")
+  app.type("Check this failure first")
+  app.press("enter")
+  assert.equal(sent.length, 1)
+  assert.ok(sent[0]!.includes("Verify · Test suite [1 of 20 failed]"))
+  assert.ok(sent[0]!.includes("Note: Check this failure first"))
+
+  // Command/test row without stdout detail (like agy PostToolUse): Space expands command inline, Enter opens full detail tab!
+  const cmdStore = new WorkspaceStore("test-activity-cmd")
+  const longCmd = "cd /home/exedev/dev/bypane && npm run typecheck && npm run build && npm test"
+  cmdStore.present({
+    id: "activity",
+    kind: "activity",
+    title: "Activity",
+    events: [
+      { id: "r1", ts: 1000, source: "hook", harness: "agy", kind: "read", title: "Read a.ts", path: join(cwd, "src/cli.ts"), cwd },
+      { id: "r2", ts: 1100, source: "hook", harness: "agy", kind: "read", title: "Read b.ts", path: join(cwd, "src/ui.ts"), cwd },
+      { id: "r3", ts: 1200, source: "hook", harness: "agy", kind: "read", title: "Check git status", command: "git status --short", cwd },
+      { id: "t1", ts: 2000, source: "hook", harness: "agy", kind: "test", status: "done", title: "Typecheck, rebuild dist, and run all 24 tests", command: longCmd, cwd },
+    ],
+    focus: true,
+  })
+  const cmdUi = createBypaneUi(cmdStore, "/tmp/test-cmd.sock")
+  const cmdApp = createTestApp({ columns: 76, rows: 30, theme: bypaneTheme, view: cmdUi.view, keys: cmdUi.keys })
+  const beforeCmd = cmdApp.screen().join("\n")
+  assert.ok(beforeCmd.includes("Explored 2 files, 1 cmd"), "Mixed read burst must distinguish files vs commands")
+  assert.ok(beforeCmd.includes("npm test"), "Bottom detail sheet must wrap long commands instead of truncating")
+
+  // Space expands the command inline on the rail.
+  cmdApp.press("space")
+  const expandedCmd = cmdApp.screen().join("\n")
+  assert.ok(expandedCmd.includes("✓ Typecheck, rebuild dist, and run all 24 tests"))
+  assert.ok(expandedCmd.includes("$ cd /home/exedev/dev/bypane"))
+
+  // Enter opens a full inspectable Markdown detail tab with the complete command.
+  cmdApp.press("enter")
+  const detailSurf = cmdStore.activeSurface()
+  assert.ok(detailSurf && detailSurf.kind === "markdown" && detailSurf.id === "activity-detail")
+  assert.ok(detailSurf.content.includes(longCmd))
+  assert.ok(detailSurf.content.includes("# Typecheck, rebuild dist, and run all 24 tests"))
+})
+
+test("4-harness hooks install non-destructively across Claude, Codex, agy, OpenCode, remove cleanly, and parse all payloads", async () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "bypane-hooks-test-"))
+  try {
+    mkdirSync(join(fakeHome, ".claude"), { recursive: true })
+    mkdirSync(join(fakeHome, ".codex"), { recursive: true })
+    mkdirSync(join(fakeHome, ".gemini", "config"), { recursive: true })
+    mkdirSync(join(fakeHome, ".config", "opencode", "plugins"), { recursive: true })
+
+    // Pre-existing third-party hooks that must remain untouched.
+    writeFileSync(
+      join(fakeHome, ".claude", "settings.json"),
+      JSON.stringify({
+        hooks: {
+          PostToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "/other/tool.sh" }] }],
+        },
+      }),
+      "utf8",
+    )
+    writeFileSync(
+      join(fakeHome, ".codex", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PostToolUse: [{ hooks: [{ type: "command", command: "/other/codex.sh" }] }],
+        },
+      }),
+      "utf8",
+    )
+    writeFileSync(
+      join(fakeHome, ".gemini", "config", "hooks.json"),
+      JSON.stringify({
+        rex: { SessionStart: [{ type: "command", command: "/other/rex.sh" }] },
+      }),
+      "utf8",
+    )
+
+    const out: string[] = []
+    await runSetupWizard({
+      yes: true,
+      skipInstall: true,
+      overrideHome: fakeHome,
+      writeOut: (s) => out.push(s),
+    })
+
+    const targets = discoverHookTargets(fakeHome)
+    assert.equal(targets.every((t) => t.detected && t.installed), true)
+
+    // Verify existing hooks preserved AND agy deliberately omits PreToolUse.
+    const claudeCfg = JSON.parse(readFileSync(join(fakeHome, ".claude", "settings.json"), "utf8")) as {
+      hooks: Record<string, unknown[]>
+    }
+    assert.equal(claudeCfg.hooks.PostToolUse?.length, 2)
+    assert.ok(JSON.stringify(claudeCfg.hooks.PostToolUse).includes("/other/tool.sh"))
+
+    const codexCfg = JSON.parse(readFileSync(join(fakeHome, ".codex", "hooks.json"), "utf8")) as {
+      hooks: Record<string, unknown[]>
+    }
+    assert.equal(codexCfg.hooks.PostToolUse?.length, 2)
+    assert.ok(JSON.stringify(codexCfg.hooks.PostToolUse).includes("/other/codex.sh"))
+
+    const agyCfg = JSON.parse(readFileSync(join(fakeHome, ".gemini", "config", "hooks.json"), "utf8")) as Record<
+      string,
+      Record<string, unknown>
+    >
+    assert.ok(agyCfg.rex?.SessionStart, "Pre-existing agy hooks must be preserved")
+    assert.ok(agyCfg.bypane?.PostToolUse)
+    assert.equal(agyCfg.bypane?.PreToolUse, undefined, "agy hook must never override PreToolUse permission decisions")
+
+    const ocPlugin = readFileSync(join(fakeHome, ".config", "opencode", "plugins", "bypane-activity.js"), "utf8")
+    assert.ok(ocPlugin.includes("tool.execute.after"))
+
+    // Verify clean removal leaves third-party hooks intact.
+    for (const t of targets) {
+      assert.equal(removeHookTarget(t).status, "removed")
+    }
+    assert.equal(discoverHookTargets(fakeHome).every((t) => !t.installed), true)
+    const claudeAfter = JSON.parse(readFileSync(join(fakeHome, ".claude", "settings.json"), "utf8")) as {
+      hooks: Record<string, unknown[]>
+    }
+    assert.equal(claudeAfter.hooks.PostToolUse?.length, 1)
+    assert.ok(JSON.stringify(claudeAfter.hooks.PostToolUse).includes("/other/tool.sh"))
+
+    // Verify payload parsing across all 4 harnesses.
+    const claudeEdit = parseHarnessHookPayload("claude", {
+      hook_event_name: "PostToolUse",
+      tool_name: "Edit",
+      tool_use_id: "tu_1",
+      cwd: "/repo",
+      tool_input: { file_path: "src/a.ts", old_string: "a\nb", new_string: "a\nc\nd" },
+    })
+    assert.equal(claudeEdit.events.length, 1)
+    assert.equal(claudeEdit.events[0]?.kind, "edit")
+    assert.equal(claudeEdit.events[0]?.added, 2)
+    assert.equal(claudeEdit.events[0]?.removed, 1)
+
+    // Self-calls to bypane MCP/CLI are filtered out.
+    const selfCall = parseHarnessHookPayload("claude", {
+      hook_event_name: "PostToolUse",
+      tool_name: "mcp__bypane__bypane_state",
+      tool_input: {},
+    })
+    assert.equal(selfCall.events.length, 0)
+
+    // Codex apply_patch parses multiple files + diff counts.
+    const codexPatch = parseHarnessHookPayload("codex", {
+      hook_event_name: "PostToolUse",
+      tool_name: "apply_patch",
+      cwd: "/repo",
+      tool_input: {
+        patch: [
+          "*** Begin Patch",
+          "*** Update File: src/x.ts",
+          "@@",
+          "-old",
+          "+new1",
+          "+new2",
+          "*** Add File: src/y.ts",
+          "+export const y = 1",
+          "*** End Patch",
+        ].join("\n"),
+      },
+    })
+    assert.equal(codexPatch.events.length, 2)
+    assert.equal(codexPatch.events[0]?.added, 2)
+    assert.equal(codexPatch.events[0]?.removed, 1)
+    assert.equal(codexPatch.events[1]?.added, 1)
+
+    // Antigravity (agy) camelCase contract.
+    const agyEdit = parseHarnessHookPayload("agy", {
+      hookEventName: "PostToolUse",
+      cwd: "/repo",
+      toolCall: {
+        id: "call_1",
+        name: "edit_file",
+        args: { Path: "/repo/src/z.ts", Edits: [{ Target: "x", Replacement: "x\ny" }] },
+      },
+    })
+    assert.equal(agyEdit.events.length, 1)
+    assert.equal(agyEdit.events[0]?.kind, "edit")
+    assert.equal(agyEdit.events[0]?.added, 1)
+
+    const agySelf = parseHarnessHookPayload("agy", {
+      hookEventName: "PostToolUse",
+      toolCall: { id: "call_2", name: "call_mcp_tool", args: { ServerName: "bypane", ToolName: "bypane_present" } },
+    })
+    assert.equal(agySelf.events.length, 0)
+
+    // OpenCode plugin payload including child subagent session.
+    const ocTool = parseHarnessHookPayload("opencode", {
+      event: "tool.execute.after",
+      tool: "bash",
+      callID: "oc_1",
+      sessionID: "child-1",
+      parentID: "root-1",
+      args: { command: "npm test" },
+      output: "ℹ tests 12\nℹ pass 12\nℹ fail 0",
+      exitCode: 0,
+      cwd: "/repo",
+    })
+    assert.equal(ocTool.events.length, 1)
+    assert.equal(ocTool.events[0]?.kind, "test")
+    assert.equal(ocTool.events[0]?.branchId, "child-1")
+    const ocAgg = aggregateActivity(ocTool.events)
+    assert.equal(ocAgg.rows.find((r) => r.kind === "test")?.artifacts[0]?.label, "12/12 passed")
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true })
+  }
+})
+
+test("Hook ingestion buffers silently without auto-docking, hydrates cleanly, and auto-negotiates MCP activityMode", async () => {
+  const session = `bypane-act-e2e-${process.pid}-${Date.now()}`
+  const spoolPath = activitySpoolPathFor(session)
+  try {
+    // 1. Hook event arrives BEFORE bypane is open: buffers silently, never auto-docks.
+    const hookRes = await ingestHookPayload(
+      "claude",
+      JSON.stringify({
+        hook_event_name: "PostToolUse",
+        tool_name: "Edit",
+        tool_use_id: "tu_buf_1",
+        cwd: process.cwd(),
+        tool_input: { file_path: "src/cli.ts", old_string: "a", new_string: "a\nb" },
+      }),
+      session,
+    )
+    assert.equal(hookRes.count, 1)
+    assert.equal(hookRes.deliveredLive, false)
+    assert.equal(readActivitySpool(session).length, 1)
+
+    // 2. Agent calls bypane_activity without open:true -> spools silently & self-negotiates hooksActive=true!
+    const mcpBuffered = await handleMcpToolCall(
+      session,
+      "bypane_activity",
+      { kind: "note", title: "Refactoring CLI flags" },
+      false,
+    )
+    assert.equal(mcpBuffered.isError, false)
+    const bufData = JSON.parse(mcpBuffered.text) as Record<string, unknown>
+    assert.equal(bufData.deliveredLive, false)
+    assert.equal(bufData.hooksActive, true)
+    assert.equal(bufData.activityMode, "hooks")
+    assert.ok(typeof bufData.hint === "string" && bufData.hint.includes("hooks"))
+
+    // 3. Companion pane opens later -> hydrates spool and receives live hook + MCP events without duplicates!
+    const store = new WorkspaceStore(session)
+    store.ingestActivity(readActivitySpool(session), { focus: true })
+    assert.equal(store.surfaces.length, 1)
+
+    const server = startIpcServer(session, createIpcHandler(store, () => null, () => {}))
+    try {
+      const liveHook = await ingestHookPayload(
+        "claude",
+        JSON.stringify({
+          hook_event_name: "PostToolUse",
+          tool_name: "Bash",
+          tool_use_id: "tu_live_1",
+          cwd: process.cwd(),
+          tool_input: { command: "npm test" },
+          tool_response: { stdout: "# tests 20\n# pass 20\n# fail 0", exit_code: 0 },
+        }),
+        session,
+      )
+      assert.equal(liveHook.deliveredLive, true)
+
+      const stateRes = await handleMcpToolCall(session, "bypane_state", {}, false)
+      assert.equal(stateRes.isError, false)
+      const stateData = JSON.parse(stateRes.text) as Record<string, unknown>
+      assert.equal(stateData.hooksActive, true)
+      assert.equal(stateData.activityMode, "hooks")
+
+      const act = store.get("activity")
+      assert.ok(act && act.kind === "activity")
+      assert.equal(act.events.length, 3)
+    } finally {
+      server.close()
+    }
+  } finally {
+    try {
+      unlinkSync(spoolPath)
+    } catch {
+      // Ignore if already removed.
+    }
+    clearActivityAutoOpen(session)
+  }
+})
+
+test("Hook auto-open triggers once on first substantive event, stays closed after dismiss, and obeys auto-open off", async () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "bypane-autoopen-test-"))
+  const session = `bypane-autoopen-${process.pid}-${Date.now()}`
+  const prevEnv = process.env.BYPANE_ACTIVITY_AUTODOCK
+  delete process.env.BYPANE_ACTIVITY_AUTODOCK
+  const dockCalls: string[] = []
+  const mockDock = (s: string) => {
+    dockCalls.push(s)
+    return { ok: true, via: "mock-rex" }
+  }
+  try {
+    // 1. Read-only lookup never pops open a pane.
+    const r1 = await ingestHookPayload(
+      "claude",
+      JSON.stringify({
+        hook_event_name: "PostToolUse",
+        tool_name: "Read",
+        cwd: process.cwd(),
+        tool_input: { file_path: "src/cli.ts" },
+      }),
+      session,
+      { overrideHome: fakeHome, onAutoDock: mockDock },
+    )
+    assert.equal(r1.autoOpened, false)
+    assert.equal(dockCalls.length, 0)
+
+    // 2. First substantive Edit auto-opens once.
+    const r2 = await ingestHookPayload(
+      "claude",
+      JSON.stringify({
+        hook_event_name: "PostToolUse",
+        tool_name: "Edit",
+        cwd: process.cwd(),
+        tool_input: { file_path: "src/cli.ts", old_string: "a", new_string: "a\nb" },
+      }),
+      session,
+      { overrideHome: fakeHome, onAutoDock: mockDock },
+    )
+    assert.equal(r2.autoOpened, true)
+    assert.deepEqual(dockCalls, [session])
+    assert.equal(existsSync(activityAutoOpenedPathFor(session)), true)
+
+    // 3. Subsequent substantive event after dismiss (still no socket) never re-opens in the same session.
+    const r3 = await ingestHookPayload(
+      "claude",
+      JSON.stringify({
+        hook_event_name: "PostToolUse",
+        tool_name: "Bash",
+        cwd: process.cwd(),
+        tool_input: { command: "npm test" },
+      }),
+      session,
+      { overrideHome: fakeHome, onAutoDock: mockDock },
+    )
+    assert.equal(r3.autoOpened, false)
+    assert.equal(dockCalls.length, 1)
+
+    // 4. Disabling via `bypane hooks auto-open off` persists activityAutoDock: false and prevents future auto-opens.
+    clearActivityAutoOpen(session)
+    assert.equal(runHooksSubcommand("auto-open", {}, fakeHome, ["off"]), 0)
+    assert.equal(loadConfig(fakeHome).activityAutoDock, false)
+
+    const r4 = await ingestHookPayload(
+      "claude",
+      JSON.stringify({
+        hook_event_name: "PostToolUse",
+        tool_name: "Edit",
+        cwd: process.cwd(),
+        tool_input: { file_path: "src/ui.ts", old_string: "x", new_string: "y" },
+      }),
+      session,
+      { overrideHome: fakeHome, onAutoDock: mockDock },
+    )
+    assert.equal(r4.autoOpened, false)
+    assert.equal(dockCalls.length, 1)
+
+    // Re-enabling works cleanly too.
+    assert.equal(runHooksSubcommand("auto-open", {}, fakeHome, ["on"]), 0)
+    assert.equal(loadConfig(fakeHome).activityAutoDock, true)
+  } finally {
+    if (prevEnv === undefined) delete process.env.BYPANE_ACTIVITY_AUTODOCK
+    else process.env.BYPANE_ACTIVITY_AUTODOCK = prevEnv
+    rmSync(fakeHome, { recursive: true, force: true })
+    clearActivityAutoOpen(session)
+    try {
+      unlinkSync(activitySpoolPathFor(session))
+    } catch {
+      // Ignore.
     }
   }
 })

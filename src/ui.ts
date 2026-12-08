@@ -37,6 +37,13 @@ import {
   wrap,
 } from "tui"
 import type { AgentAction } from "tui/agent"
+import { aggregateActivity } from "./activity.ts"
+import {
+  cycleActivityViewMode,
+  drawActivitySurface,
+  findHighlightedActivityEntry,
+  toggleActivityExpandAll,
+} from "./activity-surface.ts"
 import { AppHostManager } from "./app-host.ts"
 import { loadDemoSurfaces } from "./demo.ts"
 import { focusOriginPane, openExternally, sendToOriginPane } from "./multiplexer.ts"
@@ -373,6 +380,11 @@ export function createBypaneUi(
             ? "✓ "
             : "× "
       }
+    }
+    if (surface.kind === "activity") {
+      const stats = aggregateActivity(surface.events).stats
+      if (stats.running > 0) return "◎ "
+      if (stats.errors > 0 && surface.unread) return "! "
     }
     return surface.unread ? "• " : ""
   }
@@ -1336,7 +1348,8 @@ export function createBypaneUi(
         hints.push("n comment selection", "y copy", "Esc clear")
       } else {
         if (store.surfaces.length > 1) hints.push(`1-${Math.min(9, store.surfaces.length)} tabs`)
-        if (active.kind === "table" || active.kind === "log") hints.push("/ filter")
+        if (active.kind === "table" || active.kind === "log" || active.kind === "activity") hints.push("/ filter")
+        if (active.kind === "activity") hints.push("v view", "Space expand", "Enter open")
         if (active.kind === "table") hints.push("r sort", "y copy")
         if (active.kind === "file" || active.kind === "image") hints.push("o open")
         if (active.kind === "markdown" && active.checklist.length > 0) hints.push("Tab checks")
@@ -1451,7 +1464,8 @@ export function createBypaneUi(
             const rows: [string, string][] = [
               ["1–9 / [ / ]", "Switch surfaces (or click tabs)"],
               ["Tab", "Cycle focus (body / checklist / filter / tabs)"],
-              ["/  or  Ctrl+F", "Filter table or log lines live"],
+              ["/  or  Ctrl+F", "Filter table, log, or activity live"],
+              ["v / Space / Enter", "Activity: switch view, expand group, open file"],
               ["r", "Cycle sort column / direction (tables)"],
               ["n  or  Ctrl+E", "Attach a note to the active surface"],
               ["s  or  Ctrl+S", "Push structured feedback back to agent pane"],
@@ -1513,6 +1527,15 @@ export function createBypaneUi(
         })
       } else if (active.kind === "app") {
         drawAppSurface(frame, bodyRect, active)
+      } else if (active.kind === "activity") {
+        drawActivitySurface(frame, bodyRect, active, store, {
+          filterFocused,
+          onExitFilter: () => {
+            filterFocused = false
+          },
+          drawNotesStrip,
+          rule,
+        })
       }
     }
 
@@ -1543,13 +1566,22 @@ export function createBypaneUi(
   }
 
   function triggerOpenExternal(active: Surface) {
-    if (active.kind !== "file" && active.kind !== "image") {
-      store.setToast("Only file and image surfaces can be opened externally", "info")
+    let targetPath: string | undefined
+    let targetTitle = active.title
+    if (active.kind === "file" || active.kind === "image") {
+      targetPath = active.path
+    } else if (active.kind === "activity") {
+      const { entry } = findHighlightedActivityEntry(active)
+      targetPath = entry?.file?.path ?? entry?.child?.path ?? entry?.row?.path
+      if (targetPath) targetTitle = entry?.file?.displayPath ?? entry?.child?.displayPath ?? targetPath
+    }
+    if (!targetPath) {
+      store.setToast("Select a file, image, or file activity item to open externally", "info")
       return
     }
-    const res = hooks.onOpenExternal ? hooks.onOpenExternal(active.path) : openExternally(active.path)
+    const res = hooks.onOpenExternal ? hooks.onOpenExternal(targetPath) : openExternally(targetPath)
     if (res.ok) {
-      store.setToast(`Opened via ${res.via}: ${active.title}`, "success")
+      store.setToast(`Opened via ${res.via}: ${targetTitle}`, "success")
     } else {
       store.setToast(`Open failed: ${res.error ?? "unknown error"}`, "error")
     }
@@ -1605,7 +1637,7 @@ export function createBypaneUi(
       frame.focused = ""
       return true
     }
-    if (matchesShortcut(key, "ctrl+f") && active && (active.kind === "table" || active.kind === "log")) {
+    if (matchesShortcut(key, "ctrl+f") && active && (active.kind === "table" || active.kind === "log" || active.kind === "activity")) {
       filterFocused = true
       frame.focused = ""
       return true
@@ -1635,7 +1667,7 @@ export function createBypaneUi(
         return store.focusIndex(idx)
       }
     }
-    if (ch === "/" && active && (active.kind === "table" || active.kind === "log")) {
+    if (ch === "/" && active && (active.kind === "table" || active.kind === "log" || active.kind === "activity")) {
       filterFocused = true
       frame.focused = ""
       return true
@@ -1665,10 +1697,17 @@ export function createBypaneUi(
         store.setToast("Copied selected fragment to clipboard", "success", 1800)
         return true
       }
+      const activityPath =
+        active.kind === "activity"
+          ? (() => {
+              const { entry } = findHighlightedActivityEntry(active)
+              return entry?.file?.path ?? entry?.child?.path ?? entry?.row?.path
+            })()
+          : undefined
       const textToCopy =
         active.kind === "file" || active.kind === "image"
           ? active.path
-          : formatFeedbackSummary(active, { includeAllNotes: true })
+          : activityPath ?? formatFeedbackSummary(active, { includeAllNotes: true })
       frame.copy(textToCopy)
       store.setToast("Copied to clipboard", "success", 1800)
       return true
@@ -1685,6 +1724,16 @@ export function createBypaneUi(
       }
       const col = active.columns[active.sortColumn]
       store.setToast(`Sorted by ${col?.label ?? ""} (${active.sortDir})`, "info", 1600)
+      return true
+    }
+    if (ch === "v" && active?.kind === "activity") {
+      const nextMode = cycleActivityViewMode(active)
+      store.setToast(`Activity view: ${nextMode}`, "info", 1400)
+      return true
+    }
+    if (ch === "e" && active?.kind === "activity") {
+      const expanded = toggleActivityExpandAll(active)
+      store.setToast(expanded ? "Expanded all groups" : "Collapsed all groups", "info", 1400)
       return true
     }
     if (ch === "w" && active) {

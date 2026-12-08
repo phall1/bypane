@@ -1,7 +1,8 @@
+import type { ActivityEvent, ActivityViewMode } from "./activity.ts"
 import type { SeriesValuesSpec } from "./expr.ts"
 import type { TimelineItem } from "./primitives.ts"
 
-export type SurfaceKind = "markdown" | "file" | "image" | "table" | "chart" | "log" | "ask" | "ui" | "app"
+export type SurfaceKind = "markdown" | "file" | "image" | "table" | "chart" | "log" | "ask" | "ui" | "app" | "activity"
 
 export interface SurfaceOrigin {
   /** Multiplexer kind where the surface was pushed from. */
@@ -322,6 +323,16 @@ export interface AppSurface extends SurfaceBase {
   runtimeError?: string
 }
 
+export interface ActivitySurface extends SurfaceBase {
+  kind: "activity"
+  events: ActivityEvent[]
+  viewMode: ActivityViewMode
+  filter: string
+  highlightedId: string
+  expandedIds: string[]
+  stickToEnd: boolean
+}
+
 export type Surface =
   | MarkdownSurface
   | FileSurface
@@ -332,6 +343,7 @@ export type Surface =
   | AskSurface
   | UiSurface
   | AppSurface
+  | ActivitySurface
 
 /** Wire payloads accepted by `present` / `update` / `ask` over IPC & MCP. */
 export interface PresentMarkdownInput {
@@ -448,6 +460,17 @@ export interface PresentAppInput {
   focus?: boolean
 }
 
+export interface PresentActivityInput {
+  id?: string
+  kind: "activity"
+  title?: string
+  events: ActivityEvent[]
+  append?: boolean
+  viewMode?: ActivityViewMode
+  origin?: SurfaceOrigin
+  focus?: boolean
+}
+
 export type PresentInput =
   | PresentMarkdownInput
   | PresentFileInput
@@ -458,6 +481,7 @@ export type PresentInput =
   | PresentAskInput
   | PresentUiInput
   | PresentAppInput
+  | PresentActivityInput
 
 export interface SurfaceSummary {
   id: string
@@ -474,6 +498,16 @@ export interface SurfaceSummary {
 export type IpcRequest =
   | { id: string; op: "ping" }
   | { id: string; op: "present"; payload: PresentInput }
+  | {
+      id: string
+      op: "activity_event"
+      surfaceId?: string
+      title?: string
+      events: ActivityEvent[]
+      origin?: SurfaceOrigin
+      focus?: boolean
+      replace?: boolean
+    }
   | { id: string; op: "append_log"; surfaceId: string; lines: string[] }
   | { id: string; op: "ask_wait"; payload: PresentAskInput; timeoutMs?: number }
   | { id: string; op: "ui_wait"; payload: PresentUiInput; timeoutMs?: number }

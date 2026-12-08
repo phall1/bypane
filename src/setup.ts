@@ -4,7 +4,13 @@ import { homedir } from "node:os"
 import { delimiter, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { confirm, multiselect, select, spinner } from "tui/prompt"
-import { type BypaneConfig, loadConfig, saveConfig, type SplitDirection } from "./config.ts"
+import { type BypaneConfig, configPath, loadConfig, saveConfig, type SplitDirection } from "./config.ts"
+import {
+  discoverHookTargets,
+  type HookInstallResult,
+  installHookTarget,
+  removeHookTarget,
+} from "./hooks.ts"
 import {
   discoverMcpTargets,
   installMcpTarget,
@@ -130,6 +136,7 @@ export function mcpCommandSpec(cliAvailable: boolean): McpCommandSpec {
 export interface SetupOptions {
   yes?: boolean
   skipInstall?: boolean
+  skipHooks?: boolean
   overrideHome?: string
   installCli?: () => CliInstallResult
   onLaunchDemo?: () => Promise<void>
@@ -142,6 +149,8 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   const targets = discoverSkillTargets(options.overrideHome)
   const mcpTargets = discoverMcpTargets(options.overrideHome)
   const detectedMcpTargets = mcpTargets.filter((t) => t.detected)
+  const hookTargets = discoverHookTargets(options.overrideHome)
+  const detectedHookTargets = hookTargets.filter((t) => t.detected)
   const herdr = detectHerdrIdentity()
   const rex = detectRexIdentity()
   const tmux = detectTmuxWindow()
@@ -159,6 +168,9 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
   if (detectedMcpTargets.length > 0) {
     envParts.push(`MCP: ${detectedMcpTargets.map((t) => t.id).join(", ")}`)
   }
+  if (detectedHookTargets.length > 0) {
+    envParts.push(`hooks: ${detectedHookTargets.map((t) => t.id).join(", ")}`)
+  }
 
   out("\n")
   out(`${styled(ANSI.accent + ANSI.bold, "◈ bypane setup")}\n`)
@@ -166,6 +178,7 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
 
   let chosenSkillIds: string[]
   let chosenMcpIds: string[]
+  let chosenHookIds: string[]
   let layoutChoice: string
   let showMcpSnippet: boolean
   let launchDemo = false
@@ -177,6 +190,7 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
       .filter((t) => t.detected || t.id === "agents")
       .map((t) => t.id)
     chosenMcpIds = detectedMcpTargets.map((t) => t.id)
+    chosenHookIds = options.skipHooks ? [] : detectedHookTargets.map((t) => t.id)
     layoutChoice = `${existingConfig.splitDirection}:${existingConfig.splitRatio}`
     showMcpSnippet = chosenMcpIds.length === 0
   } else {
@@ -227,6 +241,25 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
       showMcpSnippet = wantMcp
     }
 
+    if (!options.skipHooks && detectedHookTargets.length > 0) {
+      const pickedHooks = await multiselect({
+        theme: bypaneTheme,
+        message: "Install zero-token Activity Log hooks? (other harnesses fall back to agent-pushed automatically)",
+        items: detectedHookTargets.map((t) => ({
+          value: t.id,
+          label: t.installed ? `${t.label} [installed]` : t.label,
+        })),
+        defaultValues: detectedHookTargets.map((t) => t.id),
+      })
+      if (pickedHooks === null) {
+        process.stdout.write(`${styled(ANSI.dim, "Setup cancelled.")}\n`)
+        return
+      }
+      chosenHookIds = [...pickedHooks]
+    } else {
+      chosenHookIds = []
+    }
+
     const currentLayout = existingConfig.autoDock
       ? `${existingConfig.splitDirection}:${existingConfig.splitRatio}`
       : "manual"
@@ -261,7 +294,7 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
     const [dirRaw, ratioRaw] = layoutChoice.split(":")
     const dir = (dirRaw as SplitDirection) || "right"
     const ratio = Number(ratioRaw) || 44
-    nextConfig = { autoDock: true, splitDirection: dir, splitRatio: ratio }
+    nextConfig = { ...existingConfig, autoDock: true, splitDirection: dir, splitRatio: ratio }
   }
 
   const spin = process.stdout.isTTY
@@ -299,6 +332,14 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
     if (!target) continue
     spin?.update(`Registering MCP server in ${target.id}…`)
     mcpResults.push(installMcpTarget(target, mcp, options.overrideHome))
+  }
+
+  const hookResults: HookInstallResult[] = []
+  for (const id of chosenHookIds) {
+    const target = hookTargets.find((t) => t.id === id)
+    if (!target) continue
+    spin?.update(`Installing activity hooks for ${target.id}…`)
+    hookResults.push(installHookTarget(target, mcp))
   }
 
   spin?.stop("bypane configured")
@@ -339,6 +380,18 @@ export async function runSetupWizard(options: SetupOptions = {}): Promise<void> 
         out(`  ${styled(ANSI.green, "✓")} MCP ${r.status} (${r.id}): ${r.via}\n`)
       }
     }
+  }
+
+  if (hookResults.length > 0) {
+    for (const r of hookResults) {
+      if (r.status === "failed") {
+        out(`  ${styled(ANSI.amber, "!")} Activity hook failed (${r.id}): ${r.error ?? "unknown error"}\n`)
+      } else {
+        out(`  ${styled(ANSI.green, "✓")} Activity hooks ${r.status} (${r.id}): ${r.via}\n`)
+      }
+    }
+  } else if (detectedHookTargets.length > 0) {
+    out(`  ${styled(ANSI.dim, "·")} Activity hooks skipped (agent-pushed mode active; run \`bypane hooks setup\` anytime)\n`)
   }
 
   if (showMcpSnippet) {
@@ -509,6 +562,116 @@ export function runMcpSubcommand(
 
   process.stderr.write(
     "Usage: bypane mcp [setup|status|remove] [--target claude|codex|agy|opencode|cursor|all]\n",
+  )
+  return 1
+}
+
+export function runHooksSubcommand(
+  sub: string | undefined,
+  flags: Record<string, string | boolean | string[]>,
+  overrideHome?: string,
+  extraArgs: string[] = [],
+): number {
+  const action = sub || "status"
+  const targets = discoverHookTargets(overrideHome)
+
+  if (action === "status") {
+    const cfg = loadConfig(overrideHome)
+    process.stdout.write("bypane hooks status:\n")
+    for (const t of targets) {
+      const state = t.installed ? "installed" : t.detected ? "not installed" : "not detected"
+      process.stdout.write(`  ${t.id.padEnd(10)} ${state.padEnd(16)} ${t.configPath}\n`)
+    }
+    const autoLabel =
+      cfg.autoDock && cfg.activityAutoDock
+        ? "on (first edit/test/subagent)"
+        : !cfg.autoDock
+          ? "off (autoDock disabled)"
+          : "off"
+    process.stdout.write(`  ${"auto-open".padEnd(10)} ${autoLabel.padEnd(32)} ${configPath(overrideHome)}\n`)
+    return 0
+  }
+
+  if (action === "auto-open" || action === "autoopen") {
+    const val = (extraArgs[0] || "").toLowerCase()
+    const cfg = loadConfig(overrideHome)
+    if (!val || val === "status") {
+      process.stdout.write(
+        `bypane hooks auto-open: ${cfg.activityAutoDock ? "on" : "off"} (${configPath(overrideHome)})\n`,
+      )
+      return 0
+    }
+    if (val === "on" || val === "true" || val === "enable" || val === "1") {
+      cfg.activityAutoDock = true
+      const saved = saveConfig(cfg, overrideHome)
+      process.stdout.write(`bypane hooks auto-open: on (${saved})\n`)
+      return 0
+    }
+    if (val === "off" || val === "false" || val === "disable" || val === "0") {
+      cfg.activityAutoDock = false
+      const saved = saveConfig(cfg, overrideHome)
+      process.stdout.write(`bypane hooks auto-open: off (${saved})\n`)
+      return 0
+    }
+    process.stderr.write("Usage: bypane hooks auto-open <on|off|status>\n")
+    return 1
+  }
+
+  if (action === "setup" || action === "install") {
+    const requested = typeof flags.target === "string" ? flags.target : "all"
+    const list =
+      requested === "all"
+        ? targets.filter((t) => t.detected)
+        : targets.filter((t) => t.id === requested)
+    if (list.length === 0) {
+      if (requested === "all") {
+        process.stdout.write("No supported agent harnesses detected (claude, codex, agy, opencode).\n")
+        return 0
+      }
+      process.stderr.write(
+        `Unknown hooks target "${requested}". Use: claude, codex, agy, opencode, or all.\n`,
+      )
+      return 1
+    }
+    const spec = mcpCommandSpec(isBypaneOnPath())
+    let failed = false
+    for (const t of list) {
+      const res = installHookTarget(t, spec)
+      if (res.status === "failed") {
+        failed = true
+        process.stderr.write(`bypane hooks failed (${res.id}): ${res.error ?? "unknown error"}\n`)
+      } else {
+        process.stdout.write(`bypane hooks ${res.status} (${res.id}): ${res.via}\n`)
+      }
+    }
+    return failed ? 1 : 0
+  }
+
+  if (action === "remove" || action === "uninstall") {
+    const requested = typeof flags.target === "string" ? flags.target : "all"
+    const list =
+      requested === "all"
+        ? targets.filter((t) => t.installed)
+        : targets.filter((t) => t.id === requested)
+    if (list.length === 0) {
+      process.stdout.write("No installed bypane activity hooks found.\n")
+      return 0
+    }
+    let failed = false
+    for (const t of list) {
+      const res = removeHookTarget(t)
+      if (res.status === "failed") {
+        failed = true
+        process.stderr.write(`bypane hooks remove failed (${res.id}): ${res.error ?? "unknown error"}\n`)
+      } else if (res.status === "removed") {
+        process.stdout.write(`Removed activity hooks (${res.id}): ${res.via}\n`)
+      }
+    }
+    return failed ? 1 : 0
+  }
+
+  process.stderr.write(
+    "Usage: bypane hooks <setup|status|remove|auto-open> [--target claude|codex|agy|opencode|all]\n",
   )
   return 1
 }

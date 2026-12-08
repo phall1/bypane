@@ -1,14 +1,26 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync, unlinkSync } from "node:fs"
 import { basename, extname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { runApp } from "tui"
 import { createAgent } from "tui/agent"
+import {
+  type ActivityEvent,
+  type ActivityKind,
+  type ActivityStatus,
+  activitySpoolPathFor,
+  appendActivitySpool,
+  clearActivityAutoOpen,
+  createDemoActivityEvents,
+  hasHookActivityInSpool,
+  readActivitySpool,
+} from "./activity.ts"
 import { loadDemoSurfaces } from "./demo.ts"
+import { type HookTargetId, ingestHookPayload } from "./hooks.ts"
 import { sendIpc, socketPathFor, startIpcServer } from "./ipc.ts"
 import { serveMcpStdio } from "./mcp.ts"
 import { detectCallerOrigin, resolveSessionKey } from "./multiplexer.ts"
-import { runMcpSubcommand, runSetupWizard, runSkillSubcommand } from "./setup.ts"
+import { runHooksSubcommand, runMcpSubcommand, runSetupWizard, runSkillSubcommand } from "./setup.ts"
 import { WorkspaceStore } from "./state.ts"
 import type {
   AskMode,
@@ -28,9 +40,11 @@ const HELP_TEXT = `bypane — 2 ms terminal companion pane for coding agents
 
 Usage:
   bypane [--session <id>] [--demo]               Start the live TUI pane
-  bypane setup [--yes]                           Interactive setup wizard (skills, layout, MCP)
+  bypane setup [--yes] [--no-hooks]              Interactive setup wizard (skills, layout, MCP, hooks)
   bypane skill <setup|show|status|remove>        Manage the bypane agent skill
   bypane mcp [setup|status|remove] [--session]   Start stdio MCP server, or manage agent MCP registration
+  bypane hooks <setup|status|remove|auto-open>   Manage zero-token Activity Log hooks & auto-open toggle
+  bypane activity [title] [--kind <k>] [--open]  Open Activity rail, or push an agent milestone/phase/note
   bypane show <file[:start[-end]]> [flags]       Show Markdown, code, image, or binary QuickLook
   bypane md [text] [--title <t>] [--id <id>]     Show Markdown (arg or stdin)
   bypane table [file] [--title <t>] [--id <id>]  Show JSON/CSV/TSV table (file or stdin)
@@ -93,6 +107,10 @@ function parseArgv(argv: string[]): ParsedArgs {
           key === "no-dock" ||
           key === "no-focus" ||
           key === "no-install" ||
+          key === "no-hooks" ||
+          key === "open" ||
+          key === "dock" ||
+          key === "reset" ||
           key === "raw"
         if (!isBoolFlag && next !== undefined && !next.startsWith("-")) {
           setFlag(key, next)
@@ -130,6 +148,9 @@ function parseArgv(argv: string[]): ParsedArgs {
     "setup",
     "skill",
     "mcp",
+    "hooks",
+    "hook",
+    "activity",
     "show",
     "md",
     "markdown",
@@ -271,6 +292,24 @@ export function createIpcHandler(
         const surface = store.present(req.payload)
         redraw()
         return { id: req.id, ok: true, data: store.serializeSurface(surface) }
+      }
+      case "activity_event": {
+        const surface = store.ingestActivity(req.events, {
+          surfaceId: req.surfaceId,
+          title: req.title,
+          origin: req.origin,
+          focus: req.focus,
+          replace: req.replace,
+        })
+        redraw()
+        return {
+          id: req.id,
+          ok: true,
+          data: {
+            ...store.serializeSurface(surface),
+            ...store.activityInfo(),
+          },
+        }
       }
       case "append_log": {
         const updated = store.appendLog(req.surfaceId, req.lines)
@@ -418,6 +457,16 @@ async function pushDemoToSession(
         origin,
         focus: false,
       }
+    } else if (s.kind === "activity") {
+      payload = {
+        id: s.id,
+        kind: "activity",
+        title: s.title,
+        events: s.events,
+        viewMode: s.viewMode,
+        origin,
+        focus: false,
+      }
     } else {
       continue
     }
@@ -426,9 +475,36 @@ async function pushDemoToSession(
   process.stdout.write(`Loaded demo surfaces into bypane session "${session}".\n`)
 }
 
-async function runTuiMode(session: string, loadDemo: boolean): Promise<void> {
+async function isSessionAlive(session: string): Promise<boolean> {
+  if (!existsSync(socketPathFor(session))) return false
+  try {
+    const res = await sendIpc(session, { id: "ping", op: "ping" }, { autoDock: false, timeoutMs: 250 })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+async function runTuiMode(
+  session: string,
+  loadDemo: boolean,
+  opts?: { ensureActivity?: boolean; activityTitle?: string; activityDemo?: boolean },
+): Promise<void> {
   const store = new WorkspaceStore(session)
-  if (loadDemo) loadDemoSurfaces(store)
+  if (loadDemo) {
+    loadDemoSurfaces(store)
+  } else if (opts?.activityDemo) {
+    store.ingestActivity(createDemoActivityEvents(), {
+      title: opts.activityTitle || "Activity",
+      focus: true,
+      replace: true,
+    })
+  } else {
+    const spooled = readActivitySpool(session)
+    if (spooled.length > 0 || opts?.ensureActivity) {
+      store.ingestActivity(spooled, { title: opts?.activityTitle || "Activity", focus: true })
+    }
+  }
 
   const sockPath = socketPathFor(session)
   let app: ReturnType<typeof runApp> | null = null
@@ -507,6 +583,7 @@ async function main(): Promise<void> {
     await runSetupWizard({
       yes: Boolean(parsed.flags.yes),
       skipInstall: Boolean(parsed.flags["no-install"]),
+      skipHooks: Boolean(parsed.flags["no-hooks"]),
       onLaunchDemo: async () => {
         await pushDemoToSession(session, origin, reqId, autoDock)
       },
@@ -517,6 +594,197 @@ async function main(): Promise<void> {
   if (parsed.command === "skill") {
     const code = runSkillSubcommand(parsed.positionals[0], parsed.flags)
     if (code !== 0) process.exit(code)
+    return
+  }
+
+  if (parsed.command === "hooks") {
+    const code = runHooksSubcommand(parsed.positionals[0], parsed.flags, undefined, parsed.positionals.slice(1))
+    if (code !== 0) process.exit(code)
+    return
+  }
+
+  if (parsed.command === "hook") {
+    const harnessRaw = (parsed.positionals[0] || "claude").toLowerCase()
+    const harness: HookTargetId =
+      harnessRaw === "codex" || harnessRaw === "agy" || harnessRaw === "opencode" ? harnessRaw : "claude"
+    try {
+      const raw = await readStdinAll()
+      await ingestHookPayload(harness, raw, strFlag(parsed.flags, "session"))
+    } catch {
+      // Fail open so a hook never interrupts an agent turn.
+    }
+    if (harness === "agy") {
+      process.stdout.write("{}\n")
+    }
+    return
+  }
+
+  if (parsed.command === "activity") {
+    const surfaceId = strFlag(parsed.flags, "id") || "activity"
+    const tabTitle = strFlag(parsed.flags, "title")
+    const isDemo = Boolean(parsed.flags.demo)
+    const isReset = Boolean(parsed.flags.reset)
+    const kindFlag = strFlag(parsed.flags, "kind")
+    const phaseFlag = strFlag(parsed.flags, "phase")
+    const detailFlag = strFlag(parsed.flags, "detail")
+    const pathFlag = strFlag(parsed.flags, "path")
+    const branchFlag = strFlag(parsed.flags, "branch")
+    const statusFlag = strFlag(parsed.flags, "status")
+    const positionalTitle = parsed.positionals.join(" ").trim()
+    const stdinRaw = isDemo ? "" : (await readStdinAll()).trim()
+    const interactiveTty = Boolean(process.stdout.isTTY && process.stdin.isTTY)
+    const forceDock = Boolean(parsed.flags.dock)
+
+    if (isDemo) {
+      if (interactiveTty && !forceDock && !(await isSessionAlive(session))) {
+        await runTuiMode(session, false, {
+          ensureActivity: true,
+          activityTitle: tabTitle,
+          activityDemo: true,
+        })
+        return
+      }
+      const events = createDemoActivityEvents(origin.cwd)
+      const res = await sendIpc(
+        session,
+        {
+          id: reqId,
+          op: "activity_event",
+          surfaceId,
+          title: tabTitle || "Activity",
+          events,
+          origin,
+          focus: true,
+          replace: true,
+        },
+        { autoDock },
+      )
+      if (!res.ok) {
+        process.stderr.write(`Error: ${res.error}\n`)
+        process.exit(1)
+      }
+      if (interactiveTty) {
+        process.stdout.write(`Loaded Activity demo into bypane session "${session}".\n`)
+      } else {
+        process.stdout.write(`${JSON.stringify(res.data)}\n`)
+      }
+      return
+    }
+
+    const events: ActivityEvent[] = []
+    if (stdinRaw) {
+      const parsedJson = JSON.parse(stdinRaw) as unknown
+      const list = Array.isArray(parsedJson) ? parsedJson : [parsedJson]
+      for (const item of list) {
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          const obj = item as Record<string, unknown>
+          events.push({
+            id: typeof obj.id === "string" && obj.id ? obj.id : `cli-act-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            ts: typeof obj.ts === "number" ? obj.ts : Date.now(),
+            source: "agent",
+            harness: "agent",
+            kind: (typeof obj.kind === "string" ? obj.kind : "milestone") as ActivityKind,
+            status: (typeof obj.status === "string" ? obj.status : "done") as ActivityStatus,
+            phase: typeof obj.phase === "string" ? obj.phase : undefined,
+            title: typeof obj.title === "string" ? obj.title : "Activity",
+            detail: typeof obj.detail === "string" ? obj.detail : undefined,
+            path: typeof obj.path === "string" ? resolve(obj.path) : undefined,
+            command: typeof obj.command === "string" ? obj.command : undefined,
+            branchId: typeof obj.branchId === "string" ? obj.branchId : undefined,
+            branchLabel: typeof obj.branchLabel === "string" ? obj.branchLabel : undefined,
+            cwd: origin.cwd,
+          })
+        }
+      }
+    } else if (kindFlag || positionalTitle || phaseFlag || detailFlag || pathFlag) {
+      events.push({
+        id: `cli-act-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        ts: Date.now(),
+        source: "agent",
+        harness: "agent",
+        kind: (kindFlag || (phaseFlag && !positionalTitle ? "phase" : "milestone")) as ActivityKind,
+        status: (statusFlag === "running" || statusFlag === "error" ? statusFlag : "done") as ActivityStatus,
+        phase: phaseFlag,
+        title: positionalTitle || phaseFlag || tabTitle || "Milestone",
+        detail: detailFlag,
+        path: pathFlag ? resolve(pathFlag) : undefined,
+        branchId: branchFlag,
+        branchLabel: branchFlag,
+        cwd: origin.cwd,
+      })
+    }
+
+    // No event args -> simply open/focus the live Activity tab (hydrating any spooled events).
+    const openOnly = events.length === 0
+    const wantOpen = openOnly || Boolean(parsed.flags.open)
+
+    if (isReset) {
+      clearActivityAutoOpen(session)
+      try {
+        const sp = activitySpoolPathFor(session)
+        if (existsSync(sp)) unlinkSync(sp)
+      } catch {
+        // Ignore unlink errors.
+      }
+    }
+
+    if (events.length > 0) {
+      appendActivitySpool(session, events)
+    }
+
+    // When a human runs `bypane activity` directly in an interactive terminal and no bypane is
+    // running yet, launch the TUI right in that pane instead of auto-splitting a third pane and
+    // dumping JSON into their shell (pass --dock to explicitly split a companion pane instead).
+    if (openOnly && interactiveTty && !forceDock && !(await isSessionAlive(session))) {
+      await runTuiMode(session, false, { ensureActivity: true, activityTitle: tabTitle })
+      return
+    }
+
+    const sockExists = existsSync(socketPathFor(session))
+    if (!sockExists && !wantOpen) {
+      const spoolHooks = hasHookActivityInSpool(session)
+      process.stdout.write(
+        `${JSON.stringify({
+          ok: true,
+          session,
+          id: surfaceId,
+          deliveredLive: false,
+          buffered: events.length,
+          hooksActive: spoolHooks.active,
+          activityMode: spoolHooks.active ? "hooks" : "agent",
+        })}\n`,
+      )
+      return
+    }
+
+    const toSend = isReset ? events : openOnly ? readActivitySpool(session) : events
+    const res = await sendIpc(
+      session,
+      {
+        id: reqId,
+        op: "activity_event",
+        surfaceId,
+        title: tabTitle || "Activity",
+        events: toSend,
+        origin,
+        focus: wantOpen ? focus : false,
+        replace: isReset,
+      },
+      { autoDock: autoDock && wantOpen },
+    )
+    if (!res.ok) {
+      process.stderr.write(`Error: ${res.error}\n`)
+      process.exit(1)
+    }
+    if (interactiveTty) {
+      const count =
+        res.data && typeof res.data === "object" && "eventCount" in res.data
+          ? Number((res.data as { eventCount?: unknown }).eventCount ?? 0)
+          : toSend.length
+      process.stdout.write(`Focused Activity tab (${count} events) in bypane session "${session}".\n`)
+    } else {
+      process.stdout.write(`${JSON.stringify(res.data)}\n`)
+    }
     return
   }
 

@@ -1,5 +1,14 @@
-import { readFileSync } from "node:fs"
-import { sendIpc } from "./ipc.ts"
+import { existsSync, readFileSync } from "node:fs"
+import {
+  type ActivityArtifact,
+  type ActivityEvent,
+  type ActivityKind,
+  type ActivityStatus,
+  appendActivitySpool,
+  hasHookActivityInSpool,
+} from "./activity.ts"
+import { loadConfig, saveConfig } from "./config.ts"
+import { sendIpc, socketPathFor } from "./ipc.ts"
 import { detectCallerOrigin } from "./multiplexer.ts"
 import type { IpcRequest, PresentAppInput, PresentAskInput, PresentInput, PresentUiInput, UiNode } from "./types.ts"
 
@@ -10,9 +19,9 @@ function readPackageVersion(): string {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
       version?: string
     }
-    return typeof pkg.version === "string" ? pkg.version : "0.4.0"
+    return typeof pkg.version === "string" ? pkg.version : "0.5.0"
   } catch {
-    return "0.4.0"
+    return "0.5.0"
   }
 }
 
@@ -149,6 +158,58 @@ const TOOLS: McpToolDef[] = [
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
+    name: "bypane_activity",
+    description:
+      "Record semantic milestones, phases, notes, or subagent updates in bypane's Activity rail (folded by phase with file diff chips and branching subagent lanes). Zero-config hybrid mode: when harness hooks are installed (`hooksActive: true` in the response), hooks already capture file reads/edits/commands at 0 tokens — only emit optional high-level `phase` or `note` callouts. When hooks are inactive (e.g. unsupported harness or hooks removed), push coarse milestones (`phase`, `milestone`, `edit`, `test`, `git`, `subagent`, `note`). Set `open: true` to open/focus the Activity pane; omit `open` to record silently without interrupting chat.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        surfaceId: { type: "string", description: "Activity surface ID (default 'activity')." },
+        tabTitle: { type: "string", description: "Optional tab title (default 'Activity')." },
+        kind: {
+          type: "string",
+          enum: ["phase", "milestone", "note", "edit", "read", "command", "test", "git", "subagent", "error"],
+          description: "Event kind for a single pushed event.",
+        },
+        title: { type: "string", description: "Short summary of the step or phase name." },
+        phase: { type: "string", description: "Optional phase bucket (e.g. 'Explore', 'Plan', 'Build', 'Verify', 'Ship')." },
+        status: { type: "string", enum: ["running", "done", "error"] },
+        detail: { type: "string", description: "Optional collapsible note, reasoning, or command output excerpt." },
+        path: { type: "string", description: "Optional file path so the user can press Enter to open it in bypane." },
+        startLine: { type: "number" },
+        endLine: { type: "number" },
+        added: { type: "number" },
+        removed: { type: "number" },
+        command: { type: "string" },
+        exitCode: { type: "number" },
+        branchId: { type: "string", description: "Subagent lane identifier for parallel work." },
+        branchLabel: { type: "string", description: "Subagent display name." },
+        callId: { type: "string", description: "Stable ID to update a running event in place." },
+        artifacts: {
+          type: "array",
+          description: "Optional artifact chips [{ kind, label, path?, tone? }].",
+          items: { type: "object" },
+        },
+        events: {
+          type: "array",
+          description: "Batch of activity events (alternative to single top-level fields).",
+          items: { type: "object" },
+        },
+        open: {
+          type: "boolean",
+          description: "When true, auto-dock bypane if not running and focus the Activity tab (default false).",
+        },
+        focus: { type: "boolean", description: "Focus the Activity tab when already open (default matches `open`)." },
+        autoOpen: {
+          type: "boolean",
+          description:
+            "Persistently enable or disable automatic opening of the Activity pane on first file edit/test/subagent (`~/.config/bypane/config.json`). Set `autoOpen: false` when the user asks not to auto-open activity by itself.",
+        },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
     name: "bypane_ask",
     description:
       "Present an interactive human-only decision prompt (select, multiselect, text, or confirm) in bypane. By default waits until the user submits or cancels; agents cannot submit on the user's behalf.",
@@ -243,6 +304,56 @@ function isObj(v: unknown): v is JsonObj {
   return v !== null && typeof v === "object" && !Array.isArray(v)
 }
 
+function buildAgentActivityEvent(obj: JsonObj, cwd?: string): ActivityEvent {
+  const kindRaw = typeof obj.kind === "string" ? obj.kind : "milestone"
+  const validKinds = new Set<ActivityKind>([
+    "phase",
+    "read",
+    "edit",
+    "command",
+    "test",
+    "git",
+    "subagent",
+    "milestone",
+    "note",
+    "error",
+  ])
+  const kind: ActivityKind = validKinds.has(kindRaw as ActivityKind) ? (kindRaw as ActivityKind) : "milestone"
+  const statusRaw = typeof obj.status === "string" ? obj.status : undefined
+  const status: ActivityStatus | undefined =
+    statusRaw === "running" || statusRaw === "done" || statusRaw === "error" ? statusRaw : undefined
+  const artifacts = Array.isArray(obj.artifacts)
+    ? (obj.artifacts.filter((a) => isObj(a) && typeof a.label === "string") as unknown as ActivityArtifact[])
+    : undefined
+
+  return {
+    id:
+      typeof obj.id === "string" && obj.id
+        ? obj.id
+        : `ag-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    ts: typeof obj.ts === "number" ? obj.ts : Date.now(),
+    source: "agent",
+    harness: typeof obj.harness === "string" ? obj.harness : "agent",
+    kind,
+    status,
+    phase: typeof obj.phase === "string" ? obj.phase : undefined,
+    title: typeof obj.title === "string" && obj.title ? obj.title : typeof obj.phase === "string" ? obj.phase : kind,
+    detail: typeof obj.detail === "string" ? obj.detail : undefined,
+    path: typeof obj.path === "string" ? obj.path : undefined,
+    startLine: typeof obj.startLine === "number" ? obj.startLine : undefined,
+    endLine: typeof obj.endLine === "number" ? obj.endLine : undefined,
+    added: typeof obj.added === "number" ? obj.added : undefined,
+    removed: typeof obj.removed === "number" ? obj.removed : undefined,
+    command: typeof obj.command === "string" ? obj.command : undefined,
+    exitCode: typeof obj.exitCode === "number" ? obj.exitCode : undefined,
+    branchId: typeof obj.branchId === "string" ? obj.branchId : undefined,
+    branchLabel: typeof obj.branchLabel === "string" ? obj.branchLabel : undefined,
+    callId: typeof obj.callId === "string" ? obj.callId : undefined,
+    cwd: typeof obj.cwd === "string" ? obj.cwd : cwd,
+    artifacts,
+  }
+}
+
 export async function handleMcpToolCall(
   session: string,
   toolName: string,
@@ -306,6 +417,120 @@ export async function handleMcpToolCall(
     const surfaceId = String(args.surfaceId ?? "")
     const lines = Array.isArray(args.lines) ? args.lines.map((l) => String(l)) : []
     ipcReq = { id: reqId, op: "append_log", surfaceId, lines }
+  } else if (toolName === "bypane_activity") {
+    const surfaceId = typeof args.surfaceId === "string" ? args.surfaceId : "activity"
+    const tabTitle = typeof args.tabTitle === "string" ? args.tabTitle : undefined
+    const wantOpen = args.open === true
+    const wantFocus = typeof args.focus === "boolean" ? args.focus : wantOpen
+    let savedConfigPath: string | undefined
+    if (typeof args.autoOpen === "boolean") {
+      const cfg = loadConfig()
+      cfg.activityAutoDock = args.autoOpen
+      savedConfigPath = saveConfig(cfg)
+    }
+    const activityAutoDock = loadConfig().activityAutoDock
+    const events: ActivityEvent[] = []
+    if (Array.isArray(args.events)) {
+      for (const item of args.events) {
+        if (isObj(item)) events.push(buildAgentActivityEvent(item, origin.cwd))
+      }
+    } else if (typeof args.kind === "string" || typeof args.title === "string" || typeof args.phase === "string") {
+      events.push(buildAgentActivityEvent(args, origin.cwd))
+    }
+
+    if (events.length > 0) {
+      appendActivitySpool(session, events)
+    }
+
+    const spoolHooks = hasHookActivityInSpool(session)
+    const sockExists = existsSync(socketPathFor(session))
+
+    // Pure config toggle (e.g. `bypane_activity({ autoOpen: false })`) without opening or pushing events.
+    if (savedConfigPath && events.length === 0 && !wantOpen) {
+      return {
+        text: JSON.stringify(
+          {
+            ok: true,
+            activityAutoDock,
+            configPath: savedConfigPath,
+            hooksActive: spoolHooks.active,
+            activityMode: spoolHooks.active ? "hooks" : "agent",
+          },
+          null,
+          2,
+        ),
+        isError: false,
+      }
+    }
+
+    // Never auto-pop a companion pane unless the caller explicitly passed open: true.
+    if (!sockExists && !wantOpen) {
+      const hooksActive = spoolHooks.active
+      return {
+        text: JSON.stringify(
+          {
+            ok: true,
+            id: surfaceId,
+            deliveredLive: false,
+            buffered: events.length,
+            activityAutoDock,
+            ...(savedConfigPath ? { configPath: savedConfigPath } : {}),
+            hooksActive,
+            hookHarnesses: spoolHooks.harnesses,
+            activityMode: hooksActive ? "hooks" : "agent",
+            ...(hooksActive
+              ? {
+                  hint: "Harness hooks are actively capturing file/command/subagent events; only push optional phase/note highlights.",
+                }
+              : {}),
+          },
+          null,
+          2,
+        ),
+        isError: false,
+      }
+    }
+
+    try {
+      const res = await sendIpc(
+        session,
+        {
+          id: reqId,
+          op: "activity_event",
+          surfaceId,
+          title: tabTitle,
+          events,
+          origin,
+          focus: wantFocus,
+        },
+        { autoDock: autoDock && wantOpen },
+      )
+      if (!res.ok) {
+        return { text: res.error || "bypane error", isError: true }
+      }
+      const data = isObj(res.data) ? res.data : {}
+      const hooksActive = Boolean(data.hooksActive) || spoolHooks.active
+      return {
+        text: JSON.stringify(
+          {
+            ...data,
+            deliveredLive: true,
+            hooksActive,
+            activityMode: hooksActive ? "hooks" : "agent",
+            ...(hooksActive
+              ? {
+                  hint: "Harness hooks are actively capturing file/command/subagent events; only push optional phase/note highlights.",
+                }
+              : {}),
+          },
+          null,
+          2,
+        ),
+        isError: false,
+      }
+    } catch (err) {
+      return { text: (err as Error).message, isError: true }
+    }
   } else if (toolName === "bypane_ask") {
     const payload: PresentAskInput = {
       id: typeof args.id === "string" ? args.id : undefined,
@@ -426,7 +651,7 @@ export function serveMcpStdio(session: string): void {
         capabilities: { tools: {} },
         serverInfo: { name: "bypane", title: "bypane", version: SERVER_VERSION },
         instructions:
-          "bypane is a companion terminal pane beside the user's chat (auto-splits in Rex/Herdr/tmux/Ghostty). Proactively push to bypane instead of dumping walls of text or numbered choices into chat, then write a 1-3 sentence pointer in chat: use bypane_present for 3+ step plans/checklists (markdown), docs/READMEs/code ranges for drag-to-quote review (file/markdown), 3+ row comparisons (table), metrics (chart), screenshots/binaries (image/file), or logs; bypane_ask for multi-option choices or approvals (human-only gate); bypane_ui for interactive sliders/toggles/timelines/meters with {{expr}} formulas; bypane_app for arbitrary TypeScript/JavaScript tui-sdk apps in an isolated worker; and bypane_state to read back edits and notes. Reuse stable `id` values to update tabs in place.",
+          "bypane is a companion terminal pane beside the user's chat (auto-splits in Rex/Herdr/tmux/Ghostty). Proactively push to bypane instead of dumping walls of text or numbered choices into chat, then write a 1-3 sentence pointer in chat: use bypane_present for 3+ step plans/checklists (markdown), docs/READMEs/code ranges for drag-to-quote review (file/markdown), 3+ row comparisons (table), metrics (chart), screenshots/binaries (image/file), or logs; bypane_ask for multi-option choices or approvals (human-only gate); bypane_ui for interactive sliders/toggles/timelines/meters with {{expr}} formulas; bypane_app for arbitrary TypeScript/JavaScript tui-sdk apps in an isolated worker; bypane_activity for folded session activity milestones (auto-negotiates with harness hooks: if hooksActive is true, only push optional phase/note highlights); and bypane_state to read back edits and notes. Reuse stable `id` values to update tabs in place.",
       })
     } else if (method === "ping") {
       reply(id, {})

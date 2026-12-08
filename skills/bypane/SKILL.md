@@ -32,6 +32,7 @@ any of the following:
 | Asking user to pick an option, multi-select, or confirm | `bypane_ask` / `bypane ask` | Structured human-only gate instead of numbered chat text |
 | Tuning 2+ parameters, presets, or inspecting a timeline | `bypane_ui` / `bypane ui` | Live sliders, toggles, segmented pickers, reactive `{{expr}}` stats, Gantt/step timeline |
 | Custom visualization, shader, canvas, physics, or bespoke tool | `bypane_app` / `bypane app` | Isolated TypeScript `tui-sdk` worker with full drawing and mouse/keyboard |
+| Tracking multi-step session progress, file edits, & subagents | `bypane_activity` / `bypane activity` | Folded phase/milestone rail with diff chips, branching subagent lanes, `Enter` to open files |
 
 ### Behavioral rules
 
@@ -47,8 +48,9 @@ any of the following:
 ## Using MCP vs. CLI
 
 Prefer the `bypane_*` MCP tools whenever the `bypane` MCP server is attached
-(`bypane_present`, `bypane_ui`, `bypane_app`, `bypane_ask`, `bypane_append_log`,
-`bypane_list`, `bypane_state`, `bypane_close`, `bypane_snapshot`, `bypane_act`).
+(`bypane_present`, `bypane_ui`, `bypane_app`, `bypane_ask`, `bypane_activity`,
+`bypane_append_log`, `bypane_list`, `bypane_state`, `bypane_close`,
+`bypane_snapshot`, `bypane_act`).
 Otherwise run the `bypane` CLI directly (prefix with `npx -y @bypane/cli` if not
 on `PATH`); both talk to the exact same workspace socket.
 
@@ -166,6 +168,36 @@ export default function (ctx) {
     },
   }
 }
+```
+
+## Activity rail (`bypane_activity` / `bypane activity`)
+
+`bypane` aggregates session work into a folded phase rail (`Milestones | Files | All`)
+with `+N -M` diff chips, branching subagent lanes, `Space` to expand groups, `Enter` to
+open any file in `bypane`, and `n` to quote any step back to chat.
+
+- **Auto-negotiates hooks vs. agent-pushed:** When `hooksActive: true` is returned by
+  `bypane_activity` or `bypane_state`, harness hooks (Claude Code, Codex, `agy`,
+  OpenCode) are already capturing reads/edits/commands/subagents at 0 tokens — do not
+  re-log individual tool calls; only push optional `phase` headers or `note` callouts.
+<!-- failed: dumping raw Read/Edit tool calls from the agent when hooks are active pollutes the activity rail and wastes tokens (2026-12-08); outcome: hooks capture tool ground truth while agent only adds optional semantic phase/note overlays, or pushes coarse milestones on hookless harnesses; n=1 -->
+- **On hookless harnesses** (`hooksActive: false`, e.g. Pi, DeepSeek, custom harnesses):
+  push coarse milestones (`phase`, `milestone`, `edit`, `test`, `git`, `subagent`,
+  `note`) via `bypane_activity` or `bypane activity`.
+- **Auto-open toggle (persisted across harnesses):** Hooks auto-open the Activity pane once per session on the first file edit, test run, or subagent (staying closed if dismissed with `q`). If the user asks not to auto-open Activity by itself (or to re-enable it), call `bypane_activity({ autoOpen: false })` (or run `bypane hooks auto-open off`) — this persists `activityAutoDock` in `~/.config/bypane/config.json`.
+<!-- failed: writing a chat/memory prompt rule alone cannot stop external harness hooks from auto-opening bypane (2026-12-08); outcome: agent persists activityAutoDock in config.json via MCP or CLI so hooks respect the preference across all harnesses; n=1 -->
+- **Explicit open:** Pass `open: true` (or `--open`) to focus/open the Activity tab on demand.
+
+```bash
+# Open the live Activity rail (or preview with sample data)
+bypane activity
+bypane activity --demo
+
+# Push a phase, milestone, or note from any CLI-only harness
+bypane activity "Build" --kind phase
+bypane activity "Migrated Herdr split ratio" --kind note --detail "Uses (100 - splitRatio)/100"
+bypane hooks status
+bypane hooks auto-open off   # disable automatic opening on first edit/test/subagent
 ```
 
 ## Reading human feedback

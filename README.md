@@ -7,7 +7,7 @@ A companion terminal pane for coding agents. Agents project interactive UIs, doc
 ![bypane running beside a coding agent in Rex — left pane shows pushed code review feedback and prompt, right pane shows the live Rollout Tuner generative UI](assets/hero.jpg)
 
 ```bash
-npx @bypane/cli setup    # install CLI, agent skills, and MCP servers in one step
+npx @bypane/cli setup    # install CLI, skills, MCP servers, and activity hooks in one step
 npx @bypane/cli --demo   # try the live demo workspace without configuring anything
 ```
 
@@ -83,10 +83,23 @@ Submitted action: apply
   </tr>
 </table>
 
+### 5. Live agent activity rail (`bypane activity` & zero-token hooks)
+
+> **You in chat:** Work normally — no prompt needed.
+
+**Opens automatically in `bypane`:** On the first file edit, test run, or subagent in a session, `bypane` splits beside your chat without stealing focus and folds raw tool calls into a phase rail (`EXPLORE → BUILD → VERIFY → FIX → SHIP`) with `+N -M` file diff chips, branching subagent lanes, and a command/file inspector.
+
+<img src="assets/activity-rail.png" alt="bypane live Activity rail showing Build and Verify phases, coalesced file diffs, test status chips, and bottom inspector" width="500" />
+
+- **Zero-config hybrid capture:** `bypane setup` (or `bypane hooks setup`) installs lightweight lifecycle hooks for **Claude Code**, **Codex**, **Antigravity (`agy`)**, and **OpenCode** so tool calls stream at 0 LLM tokens. Other harnesses (Pi, DeepSeek, custom agents) automatically push coarse milestones via `bypane_activity` / `bypane activity`.
+- **Interactive, not read-only:** Press `v` to switch between **`Milestones`**, deduplicated **`Files`**, and **`All`**; `Space` to expand a file group or command inline; `Enter` to open any touched file or full command detail tab; `/` to filter; or `n` to quote a specific step straight back to chat.
+- **Stay in control:** Dismissing with `q` keeps the pane closed for the rest of that session. Prefer manual-only? Tell your agent *"don't auto-open activity"* (`bypane_activity({ autoOpen: false })`) or run `bypane hooks auto-open off`.
+
 ---
 
 ## Why bypane
 
+- **Live folded activity without chat scrollback noise:** Coalesces repetitive `Read`/`Edit` bursts into per-file `+N -M` summaries, promotes tests/errors/subagents, and stays one keypress (`Enter` / `n`) away from opening a file or commenting on a step.
 - **Generative terminal UIs on demand:** Agents compose sliders, toggles, segmented pickers, meters, Gantt/step timelines, and reactive `{{expr}}` formulas with `bypane ui`, or run full custom TypeScript/JavaScript `tui-sdk` apps (shaders, canvases, animations, mouse drag) in isolated workers with `bypane app`.
 - **Precision push-back with zero copy-paste (`n`, `s`):** Drag or double-click text in Markdown or code to attach a quoted comment (`Quote:` + `:start-end`), or leave notes scoped to a specific slider state or timeline stage. Submit buttons push immediately, and already-sent notes are never duplicated.
 - **Human-only gates (`ask`, `--wait`):** Decisions and submit buttons stay strictly human-gated so agents can propose defaults while you keep final approval.
@@ -102,7 +115,7 @@ Requires Node.js 24+.
 npx @bypane/cli setup
 ```
 
-Installs `bypane` on your `PATH`, adds the `bypane` skill to your agent folders, registers `bypane mcp` in detected agents (Claude Code, Codex, Antigravity, OpenCode, Cursor), sets your preferred Rex/Herdr/tmux split layout, and offers to open a live demo pane.
+Installs `bypane` on your `PATH`, adds the `bypane` skill to your agent folders, registers `bypane mcp` in detected agents (Claude Code, Codex, Antigravity, OpenCode, Cursor), installs zero-token Activity Log hooks (Claude Code, Codex, Antigravity, OpenCode), sets your preferred Rex/Herdr/tmux/Ghostty split layout, and offers to open a live demo pane.
 
 ### Option 2: Let your coding agent set it up
 
@@ -142,8 +155,9 @@ bypane app examples/spring-studio.ts --id spring --title "Spring Studio"
 | `1–9` / `[` `]` | Switch tabs (or click with mouse) |
 | `Tab` / `Shift+Tab` | Cycle focus across controls, checklists, filters, custom app widgets, and tabs |
 | `←` `→` / `↑` `↓` | Adjust sliders and segmented controls, step timeline stages, or scroll |
-| `Space` / `Enter` | Toggle checkboxes/switches, press buttons, or submit a decision prompt |
-| `/` or `Ctrl+F` | Filter table rows or log lines |
+| `Space` / `Enter` | Toggle checkboxes/switches, expand Activity groups/commands, open files/details, or submit a decision |
+| `v` / `e` | Activity rail: cycle `Milestones → Files → All` / expand or collapse all groups |
+| `/` or `Ctrl+F` | Filter table rows, log lines, or Activity items |
 | `r` | Cycle column sort (tables) |
 | `y` | Copy the highlighted fragment, selected row, file path, or full summary |
 | `w` or `Ctrl+W` | Close the current tab (and stop any attached app worker) |
@@ -232,19 +246,29 @@ cat tuner.json | bypane ui --id tuner --title "Rollout Tuner" --wait
 bypane app examples/spring-studio.ts --id spring --title "Spring Studio"
 bypane app --id spring --state '{"stiffness":420,"damping":14}'
 
+# Open the live Activity rail (in-place in an interactive terminal, or --dock to split)
+bypane activity
+bypane activity --demo
+
+# Push a phase, milestone, or note from any CLI-only harness
+bypane activity "Build" --kind phase
+bypane activity "Switched Herdr resize math" --kind note --detail "Uses (100 - splitRatio)/100"
+
 # Read current tab state (checked items, notes, selected row, UI/app state)
 bypane state
 
-# Manage installed agent skill files and MCP registrations
+# Manage installed agent skills, MCP registrations, and Activity Log hooks
 bypane skill setup | status | show | remove
 bypane mcp setup | status | remove
+bypane hooks setup | status | remove | auto-open <on|off>
 ```
 
 ### MCP Server
 
 `bypane setup` (or `bypane mcp setup`) registers `bypane mcp` automatically in detected agents (Claude Code, Codex, Antigravity, OpenCode, Cursor) so `bypane_*` tools appear directly in the agent's tool list:
 
-- `bypane_present`: create or update `markdown`, `file`, `image`, `table`, `chart`, `log`, `ui`, or `app` tabs
+- `bypane_present`: create or update `markdown`, `file`, `image`, `table`, `chart`, `log`, `ui`, `app`, or `activity` tabs
+- `bypane_activity`: push semantic phases/milestones/notes (auto-negotiates with hooks via `hooksActive`), open the rail (`open: true`), or toggle `autoOpen: false|true` in config
 - `bypane_ui`: compose a declarative generative UI tree with `{{expr}}` formulas and optional `wait: true` human submission
 - `bypane_app`: run arbitrary TypeScript/JavaScript `tui` SDK code (`path` or inline `code`) in an isolated worker, stream live `state` patches, or block with `wait: true`
 - `bypane_append_log`: append lines to an open log tab
