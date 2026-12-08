@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import {
   type ActivityEvent,
   type ActivityStatus,
@@ -1105,17 +1105,4 @@ export async function ingestHookPayload(
   } catch {
     return { session, count: events.length, deliveredLive: false, autoOpened: false }
   }
-}
-
-export function hookInstalledSummary(overrideHome?: string): { installed: HookTargetId[]; detected: HookTargetId[] } {
-  const targets = discoverHookTargets(overrideHome)
-  return {
-    installed: targets.filter((t) => t.installed).map((t) => t.id),
-    detected: targets.filter((t) => t.detected).map((t) => t.id),
-  }
-}
-
-/** Tiny helper used by tests & CLI to verify a filename label. */
-export function hookFileBasename(filePath: string): string {
-  return basename(filePath)
 }
