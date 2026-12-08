@@ -1,5 +1,17 @@
 import assert from "node:assert/strict"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
@@ -20,13 +32,14 @@ import { createDemoPng, loadDemoSurfaces } from "../src/demo.ts"
 import { evalExpr, evalNumber, evalSeriesValues, interpolateText } from "../src/expr.ts"
 import {
   discoverHookTargets,
+  installHookTarget,
   ingestHookPayload,
   parseHarnessHookPayload,
   removeHookTarget,
 } from "../src/hooks.ts"
 import { sendIpc, socketPathFor, startIpcServer } from "../src/ipc.ts"
 import { handleMcpToolCall } from "../src/mcp.ts"
-import { discoverMcpTargets, removeMcpTarget } from "../src/mcp-register.ts"
+import { discoverMcpTargets, installMcpTarget, removeMcpTarget } from "../src/mcp-register.ts"
 import {
   autoDockPane,
   canAutoDock,
@@ -1818,4 +1831,75 @@ test("CLI parser keeps dash-leading values attached to their flag", () => {
   assert.equal(c.flags.id, "x")
   assert.equal(c.flags.session, true)
   assert.deepEqual(parseArgv(["md", "--title=-x"]).flags.title, "-x")
+})
+
+test("Config installers never clobber unparseable configs, keep symlinks/modes, and only strip bypane's own hook commands", () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), "bypane-noclobber-"))
+  try {
+    const spec = { command: "bypane", args: ["mcp"], shell: "bypane mcp", viaNpx: false }
+    // 1. OpenCode JSONC with comments must survive untouched; install reports failure instead of wiping it.
+    const ocDir = join(fakeHome, ".config", "opencode")
+    mkdirSync(ocDir, { recursive: true })
+    const jsonc = '{\n  // my providers\n  "model": "anthropic/claude",\n  "provider": { "x": {} },\n}\n'
+    writeFileSync(join(ocDir, "opencode.json"), jsonc, "utf8")
+    const oc = discoverMcpTargets(fakeHome).find((t) => t.id === "opencode")!
+    const ocRes = installMcpTarget(oc, spec, fakeHome)
+    assert.equal(ocRes.status, "failed")
+    assert.match(ocRes.error ?? "", /refusing to modify/)
+    assert.equal(readFileSync(join(ocDir, "opencode.json"), "utf8"), jsonc)
+
+    // 2. Claude settings with a trailing comma: hooks install fails closed, file is byte-identical.
+    const claudeDir = join(fakeHome, ".claude")
+    mkdirSync(claudeDir, { recursive: true })
+    const broken = '{ "permissions": { "allow": ["Bash(ls)"] }, }'
+    writeFileSync(join(claudeDir, "settings.json"), broken, "utf8")
+    const claudeHook = discoverHookTargets(fakeHome).find((t) => t.id === "claude")!
+    assert.equal(installHookTarget(claudeHook, spec).status, "failed")
+    assert.equal(readFileSync(join(claudeDir, "settings.json"), "utf8"), broken)
+
+    // 3. Symlinked config (dotfile manager) is written through, link preserved, mode preserved.
+    const realDir = join(fakeHome, "dotfiles")
+    mkdirSync(realDir, { recursive: true })
+    const realSettings = join(realDir, "settings.json")
+    writeFileSync(
+      realSettings,
+      JSON.stringify({
+        hooks: {
+          PostToolUse: [
+            {
+              matcher: "*",
+              hooks: [
+                { type: "command", command: "bypane hook claude", timeout: 5 },
+                { type: "command", command: "/mine/audit.sh" },
+              ],
+            },
+          ],
+        },
+      }),
+      { encoding: "utf8", mode: 0o640 },
+    )
+    chmodSync(realSettings, 0o640)
+    rmSync(join(claudeDir, "settings.json"))
+    symlinkSync(realSettings, join(claudeDir, "settings.json"))
+
+    const target = discoverHookTargets(fakeHome).find((t) => t.id === "claude")!
+    assert.equal(installHookTarget(target, spec).status, "updated")
+    assert.equal(lstatSync(join(claudeDir, "settings.json")).isSymbolicLink(), true, "symlink must survive")
+    assert.equal(statSync(realSettings).mode & 0o777, 0o640, "file mode must survive")
+    const afterInstall = readFileSync(realSettings, "utf8")
+    assert.ok(afterInstall.includes("/mine/audit.sh"), "user command sharing bypane's group must survive install")
+
+    // 4. Removal strips only bypane's command from the shared group.
+    assert.equal(removeHookTarget(discoverHookTargets(fakeHome).find((t) => t.id === "claude")!).status, "removed")
+    const afterRemove = JSON.parse(readFileSync(realSettings, "utf8")) as {
+      hooks: { PostToolUse?: { hooks: { command: string }[] }[] }
+    }
+    assert.deepEqual(
+      afterRemove.hooks.PostToolUse?.flatMap((g) => g.hooks.map((h) => h.command)),
+      ["/mine/audit.sh"],
+    )
+    assert.equal(lstatSync(join(claudeDir, "settings.json")).isSymbolicLink(), true)
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true })
+  }
 })

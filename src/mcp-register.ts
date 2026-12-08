@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
+import { readJsonObject, readJsonObjectForUpdate, writeJsonObject } from "./json-file.ts"
 
 export type McpTargetId = "claude" | "codex" | "agy" | "opencode" | "cursor"
 
@@ -52,30 +53,8 @@ function hasBinary(name: string): boolean {
   }
 }
 
-function readJsonSafe(filePath: string): Record<string, unknown> {
-  if (!existsSync(filePath)) return {}
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>
-    }
-  } catch {
-    // Fall through to empty object if malformed.
-  }
-  return {}
-}
-
-function writeJsonAtomic(filePath: string, data: Record<string, unknown>): void {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const existed = existsSync(filePath)
-  writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, {
-    encoding: "utf8",
-    ...(existed ? {} : { mode: 0o600 }),
-  })
-}
-
 function hasJsonServer(filePath: string, containerKey: "mcpServers" | "mcp"): boolean {
-  const doc = readJsonSafe(filePath)
+  const doc = readJsonObject(filePath)
   const bag = doc[containerKey]
   if (!bag || typeof bag !== "object" || Array.isArray(bag)) return false
   return "bypane" in (bag as Record<string, unknown>)
@@ -216,13 +195,13 @@ export function installMcpTarget(
         )
         return { id: target.id, path: target.configPath, status, via: "claude mcp add -s user" }
       }
-      const doc = readJsonSafe(target.configPath)
+      const doc = readJsonObjectForUpdate(target.configPath)
       const servers =
         doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
           ? { ...(doc.mcpServers as Record<string, unknown>) }
           : {}
       servers.bypane = { type: "stdio", command: spec.command, args: spec.args, env: {} }
-      writeJsonAtomic(target.configPath, { ...doc, mcpServers: servers })
+      writeJsonObject(target.configPath, { ...doc, mcpServers: servers })
       return { id: target.id, path: target.configPath, status, via: target.configPath }
     }
 
@@ -251,18 +230,18 @@ export function installMcpTarget(
         })
         return { id: target.id, path: target.configPath, status, via: "agy mcp add" }
       }
-      const doc = readJsonSafe(target.configPath)
+      const doc = readJsonObjectForUpdate(target.configPath)
       const servers =
         doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
           ? { ...(doc.mcpServers as Record<string, unknown>) }
           : {}
       servers.bypane = { command: spec.command, args: spec.args, disabled: false }
-      writeJsonAtomic(target.configPath, { ...doc, mcpServers: servers })
+      writeJsonObject(target.configPath, { ...doc, mcpServers: servers })
       return { id: target.id, path: target.configPath, status, via: target.configPath }
     }
 
     if (target.id === "opencode") {
-      const doc = readJsonSafe(target.configPath)
+      const doc = readJsonObjectForUpdate(target.configPath)
       const mcp =
         doc.mcp && typeof doc.mcp === "object" && !Array.isArray(doc.mcp)
           ? { ...(doc.mcp as Record<string, unknown>) }
@@ -272,18 +251,18 @@ export function installMcpTarget(
         command: [spec.command, ...spec.args],
         enabled: true,
       }
-      writeJsonAtomic(target.configPath, { ...doc, mcp })
+      writeJsonObject(target.configPath, { ...doc, mcp })
       return { id: target.id, path: target.configPath, status, via: target.configPath }
     }
 
     // Cursor (~/.cursor/mcp.json)
-    const doc = readJsonSafe(target.configPath)
+    const doc = readJsonObjectForUpdate(target.configPath)
     const servers =
       doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)
         ? { ...(doc.mcpServers as Record<string, unknown>) }
         : {}
     servers.bypane = { command: spec.command, args: spec.args }
-    writeJsonAtomic(target.configPath, { ...doc, mcpServers: servers })
+    writeJsonObject(target.configPath, { ...doc, mcpServers: servers })
     return { id: target.id, path: target.configPath, status, via: target.configPath }
   } catch (err) {
     return {
@@ -311,10 +290,10 @@ export function removeMcpTarget(target: McpTarget, overrideHome?: string): McpRe
         })
         return { id: target.id, path: target.configPath, status: "removed", via: "claude mcp remove" }
       }
-      const doc = readJsonSafe(target.configPath)
+      const doc = readJsonObjectForUpdate(target.configPath)
       if (doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)) {
         delete (doc.mcpServers as Record<string, unknown>).bypane
-        writeJsonAtomic(target.configPath, doc)
+        writeJsonObject(target.configPath, doc)
       }
       return { id: target.id, path: target.configPath, status: "removed", via: target.configPath }
     }
@@ -341,27 +320,27 @@ export function removeMcpTarget(target: McpTarget, overrideHome?: string): McpRe
         })
         return { id: target.id, path: target.configPath, status: "removed", via: "agy mcp remove" }
       }
-      const doc = readJsonSafe(target.configPath)
+      const doc = readJsonObjectForUpdate(target.configPath)
       if (doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)) {
         delete (doc.mcpServers as Record<string, unknown>).bypane
-        writeJsonAtomic(target.configPath, doc)
+        writeJsonObject(target.configPath, doc)
       }
       return { id: target.id, path: target.configPath, status: "removed", via: target.configPath }
     }
 
     if (target.id === "opencode") {
-      const doc = readJsonSafe(target.configPath)
+      const doc = readJsonObjectForUpdate(target.configPath)
       if (doc.mcp && typeof doc.mcp === "object" && !Array.isArray(doc.mcp)) {
         delete (doc.mcp as Record<string, unknown>).bypane
-        writeJsonAtomic(target.configPath, doc)
+        writeJsonObject(target.configPath, doc)
       }
       return { id: target.id, path: target.configPath, status: "removed", via: target.configPath }
     }
 
-    const doc = readJsonSafe(target.configPath)
+    const doc = readJsonObjectForUpdate(target.configPath)
     if (doc.mcpServers && typeof doc.mcpServers === "object" && !Array.isArray(doc.mcpServers)) {
       delete (doc.mcpServers as Record<string, unknown>).bypane
-      writeJsonAtomic(target.configPath, doc)
+      writeJsonObject(target.configPath, doc)
     }
     return { id: target.id, path: target.configPath, status: "removed", via: target.configPath }
   } catch (err) {

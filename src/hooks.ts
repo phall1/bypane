@@ -15,6 +15,7 @@ import {
 } from "./activity.ts"
 import { loadConfig } from "./config.ts"
 import { sendIpc, socketPathFor } from "./ipc.ts"
+import { readJsonObject, readJsonObjectForUpdate, writeJsonObject } from "./json-file.ts"
 import type { McpCommandSpec } from "./mcp-register.ts"
 import { autoDockPane, canAutoDock, detectCallerOrigin, resolveSessionKey } from "./multiplexer.ts"
 
@@ -62,28 +63,6 @@ function hasBinary(name: string): boolean {
   }
 }
 
-function readJsonSafe(filePath: string): Record<string, unknown> {
-  if (!existsSync(filePath)) return {}
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>
-    }
-  } catch {
-    // Malformed JSON -> leave empty fallback.
-  }
-  return {}
-}
-
-function writeJsonSafe(filePath: string, data: Record<string, unknown>): void {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const existed = existsSync(filePath)
-  writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, {
-    encoding: "utf8",
-    ...(existed ? {} : { mode: 0o600 }),
-  })
-}
-
 function isBypaneHookCommand(cmd: unknown): boolean {
   if (typeof cmd !== "string") return false
   return /\bbypane\b[^\n]*\bhook\s+(claude|codex|agy|opencode)\b/.test(cmd) ||
@@ -95,13 +74,13 @@ function entryHasBypaneHook(entry: unknown): boolean {
   const obj = entry as Record<string, unknown>
   if (isBypaneHookCommand(obj.command)) return true
   if (Array.isArray(obj.hooks)) {
-    return obj.hooks.some((h) => h && typeof h === "object" && isBypaneHookCommand((h as Record<string, unknown>).command))
+    return obj.hooks.some(isBypaneHookObject)
   }
   return false
 }
 
 function hasHooksBagInstalled(filePath: string): boolean {
-  const doc = readJsonSafe(filePath)
+  const doc = readJsonObject(filePath)
   const hooks = doc.hooks
   if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) return false
   for (const val of Object.values(hooks as Record<string, unknown>)) {
@@ -111,7 +90,7 @@ function hasHooksBagInstalled(filePath: string): boolean {
 }
 
 function hasAgyHookInstalled(filePath: string): boolean {
-  const doc = readJsonSafe(filePath)
+  const doc = readJsonObject(filePath)
   return Boolean(doc.bypane && typeof doc.bypane === "object")
 }
 
@@ -293,12 +272,37 @@ export default {
 `
 }
 
+function isBypaneHookObject(h: unknown): boolean {
+  return Boolean(h && typeof h === "object" && isBypaneHookCommand((h as Record<string, unknown>).command))
+}
+
+/**
+ * Removes only bypane's own commands from a hook event list. A matcher group the user shares with
+ * bypane keeps the user's commands; a group left with no commands is dropped.
+ */
+function stripBypaneHooks(list: readonly unknown[]): { next: unknown[]; changed: boolean } {
+  const next: unknown[] = []
+  let changed = false
+  for (const entry of list) {
+    if (!entryHasBypaneHook(entry)) {
+      next.push(entry)
+      continue
+    }
+    changed = true
+    const obj = entry as Record<string, unknown>
+    if (isBypaneHookCommand(obj.command) || !Array.isArray(obj.hooks)) continue
+    const kept = obj.hooks.filter((h) => !isBypaneHookObject(h))
+    if (kept.length > 0) next.push({ ...obj, hooks: kept })
+  }
+  return { next, changed }
+}
+
 function upsertJsonHooksBag(
   filePath: string,
   events: { name: string; matcher?: string }[],
   command: string,
 ): void {
-  const doc = readJsonSafe(filePath)
+  const doc = readJsonObjectForUpdate(filePath)
   const hooks =
     doc.hooks && typeof doc.hooks === "object" && !Array.isArray(doc.hooks)
       ? { ...(doc.hooks as Record<string, unknown>) }
@@ -306,7 +310,7 @@ function upsertJsonHooksBag(
 
   for (const ev of events) {
     const existing = Array.isArray(hooks[ev.name]) ? [...(hooks[ev.name] as unknown[])] : []
-    const cleaned = existing.filter((entry) => !entryHasBypaneHook(entry))
+    const cleaned = stripBypaneHooks(existing).next
     const newEntry: Record<string, unknown> = {
       ...(ev.matcher ? { matcher: ev.matcher } : {}),
       hooks: [{ type: "command", command, timeout: 5 }],
@@ -315,20 +319,20 @@ function upsertJsonHooksBag(
     hooks[ev.name] = cleaned
   }
 
-  writeJsonSafe(filePath, { ...doc, hooks })
+  writeJsonObject(filePath, { ...doc, hooks })
 }
 
 function removeFromJsonHooksBag(filePath: string): boolean {
   if (!existsSync(filePath)) return false
-  const doc = readJsonSafe(filePath)
+  const doc = readJsonObjectForUpdate(filePath)
   if (!doc.hooks || typeof doc.hooks !== "object" || Array.isArray(doc.hooks)) return false
   const hooks = { ...(doc.hooks as Record<string, unknown>) }
   let changed = false
 
   for (const [eventName, list] of Object.entries(hooks)) {
     if (!Array.isArray(list)) continue
-    const next = list.filter((entry) => !entryHasBypaneHook(entry))
-    if (next.length !== list.length) {
+    const { next, changed: stripped } = stripBypaneHooks(list)
+    if (stripped) {
       changed = true
       if (next.length === 0) {
         delete hooks[eventName]
@@ -338,7 +342,7 @@ function removeFromJsonHooksBag(filePath: string): boolean {
     }
   }
   if (!changed) return false
-  writeJsonSafe(filePath, { ...doc, hooks })
+  writeJsonObject(filePath, { ...doc, hooks })
   return true
 }
 
@@ -383,7 +387,7 @@ export function installHookTarget(
 
     if (target.id === "agy") {
       const cmd = buildHookShellCommand(mcpSpec, "agy")
-      const doc = readJsonSafe(target.configPath)
+      const doc = readJsonObjectForUpdate(target.configPath)
       // Deliberately omit PreToolUse on agy so bypane never interferes with permission decisions.
       doc.bypane = {
         SessionStart: [{ type: "command", command: cmd, timeout: 5 }],
@@ -395,7 +399,7 @@ export function installHookTarget(
         ],
         Stop: [{ type: "command", command: cmd, timeout: 5 }],
       }
-      writeJsonSafe(target.configPath, doc)
+      writeJsonObject(target.configPath, doc)
       return { id: target.id, path: target.configPath, status, via: target.configPath }
     }
 
@@ -429,12 +433,12 @@ export function removeHookTarget(target: HookTarget): HookRemoveResult {
       }
     }
     if (target.id === "agy") {
-      const doc = readJsonSafe(target.configPath)
+      const doc = readJsonObjectForUpdate(target.configPath)
       if (!("bypane" in doc)) {
         return { id: target.id, path: target.configPath, status: "missing", via: target.configPath }
       }
       delete doc.bypane
-      writeJsonSafe(target.configPath, doc)
+      writeJsonObject(target.configPath, doc)
       return { id: target.id, path: target.configPath, status: "removed", via: target.configPath }
     }
     if (existsSync(target.configPath) && hasOpencodePluginInstalled(target.configPath)) {
