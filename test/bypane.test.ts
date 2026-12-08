@@ -6,7 +6,7 @@ import { test } from "node:test"
 import { createTestApp } from "tui"
 import { createAgent } from "tui/agent"
 import { selectPrompt } from "tui/prompt"
-import { createIpcHandler } from "../src/cli.ts"
+import { createIpcHandler, parseArgv } from "../src/cli.ts"
 import {
   activityAutoOpenedPathFor,
   activitySpoolPathFor,
@@ -1798,4 +1798,24 @@ test("IPC socket paths stay under the sun_path limit and the server survives mal
   } finally {
     server.close()
   }
+})
+
+test("CLI parser keeps dash-leading values attached to their flag", () => {
+  const a = parseArgv(["activity", "Perf", "--detail", "-5% p95 latency", "--kind", "milestone"])
+  assert.equal(a.command, "activity")
+  assert.deepEqual(a.positionals, ["Perf"])
+  assert.equal(a.flags.detail, "-5% p95 latency")
+  assert.equal(a.flags.kind, "milestone")
+
+  const b = parseArgv(["ask", "-p", "- pick one", "-o", "-1", "-o", "2", "--no-dock"])
+  assert.equal(b.flags.prompt, "- pick one")
+  assert.deepEqual(b.flags.option, ["-1", "2"])
+  assert.equal(b.flags["no-dock"], true)
+
+  // Real flags still terminate a value-taking flag.
+  const c = parseArgv(["md", "--title", "--id", "x", "-s", "-t", "T"])
+  assert.equal(c.flags.title, "T")
+  assert.equal(c.flags.id, "x")
+  assert.equal(c.flags.session, true)
+  assert.deepEqual(parseArgv(["md", "--title=-x"]).flags.title, "-x")
 })

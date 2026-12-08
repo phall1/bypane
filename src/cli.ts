@@ -67,7 +67,15 @@ interface ParsedArgs {
   flags: Record<string, string | boolean | string[]>
 }
 
-function parseArgv(argv: string[]): ParsedArgs {
+/**
+ * A following argv entry is the next flag only if it looks like one (`--name` or `-x`).
+ * Values such as `-5% latency`, `- item` or `-3` stay attached to the preceding flag.
+ */
+function looksLikeFlag(arg: string): boolean {
+  return /^--[a-zA-Z]/.test(arg) || /^-[a-zA-Z]$/.test(arg)
+}
+
+export function parseArgv(argv: string[]): ParsedArgs {
   const flags: Record<string, string | boolean | string[]> = {}
   const rest: string[] = []
   const multiFlags = new Set(["option", "series"])
@@ -112,7 +120,7 @@ function parseArgv(argv: string[]): ParsedArgs {
           key === "dock" ||
           key === "reset" ||
           key === "raw"
-        if (!isBoolFlag && next !== undefined && !next.startsWith("-")) {
+        if (!isBoolFlag && next !== undefined && !looksLikeFlag(next)) {
           setFlag(key, next)
           i++
         } else {
@@ -133,7 +141,7 @@ function parseArgv(argv: string[]): ParsedArgs {
       }
       const key = map[short] ?? short
       const next = argv[i + 1]
-      if (key !== "help" && key !== "yes" && next !== undefined && !next.startsWith("-")) {
+      if (key !== "help" && key !== "yes" && next !== undefined && !looksLikeFlag(next)) {
         setFlag(key, next)
         i++
       } else {
