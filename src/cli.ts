@@ -540,6 +540,7 @@ async function runTuiMode(
       () => driver,
       () => app?.redraw(),
     ),
+    (err) => store.setToast(`IPC socket unavailable: ${err.message}`, "error", 10_000),
   )
 
   const code = await app.done()

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs"
 import { createConnection, createServer, type Server, type Socket } from "node:net"
 import { tmpdir } from "node:os"
@@ -18,9 +19,27 @@ export function socketDir(): string {
   return dir
 }
 
+/**
+ * Unix socket paths are capped by `sun_path` (104 bytes on macOS, 108 on Linux,
+ * including the NUL). macOS `$TMPDIR` alone is ~48 bytes, so a long session key
+ * (explicit `--session`, Ghostty/Herdr ids) would make `listen` fail with EINVAL.
+ */
+const MAX_SOCKET_PATH_BYTES = 103
+
 export function socketPathFor(session: string): string {
+  const dir = socketDir()
   const safe = session.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 72)
-  return join(socketDir(), `${safe}.sock`)
+  const path = join(dir, `${safe}.sock`)
+  if (Buffer.byteLength(path) <= MAX_SOCKET_PATH_BYTES) return path
+  // Keep a readable prefix, disambiguated by a hash of the full session key.
+  const hash = createHash("sha256").update(session).digest("hex").slice(0, 16)
+  const room = MAX_SOCKET_PATH_BYTES - Buffer.byteLength(join(dir, `-${hash}.sock`))
+  const prefix = room > 0 ? safe.slice(0, room) : ""
+  return join(dir, `${prefix ? `${prefix}-` : ""}${hash}.sock`)
+}
+
+function isRequestShape(value: unknown): value is IpcRequest {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function createLineParser(onLine: (line: string) => void): (chunk: Buffer | Uint8Array) => void {
@@ -45,7 +64,11 @@ export interface IpcServerHandle {
   close: () => void
 }
 
-export function startIpcServer(session: string, handler: IpcHandler): IpcServerHandle {
+export function startIpcServer(
+  session: string,
+  handler: IpcHandler,
+  onError?: (err: Error) => void,
+): IpcServerHandle {
   const path = socketPathFor(session)
   try {
     if (existsSync(path)) unlinkSync(path)
@@ -57,15 +80,20 @@ export function startIpcServer(session: string, handler: IpcHandler): IpcServerH
     socket.on(
       "data",
       createLineParser((line) => {
-        let parsed: IpcRequest
+        let parsed: unknown
         try {
-          parsed = JSON.parse(line) as IpcRequest
+          parsed = JSON.parse(line)
         } catch {
+          parsed = undefined
+        }
+        if (!isRequestShape(parsed)) {
           const errRes: IpcResponse = { id: "", ok: false, error: "Invalid JSON request" }
           socket.write(`${JSON.stringify(errRes)}\n`)
           return
         }
-        Promise.resolve(handler(parsed))
+        const req = parsed
+        Promise.resolve()
+          .then(() => handler(req))
           .then((res) => {
             if (!socket.destroyed) {
               socket.write(`${JSON.stringify(res)}\n`)
@@ -74,7 +102,7 @@ export function startIpcServer(session: string, handler: IpcHandler): IpcServerH
           .catch((err) => {
             if (!socket.destroyed) {
               const errRes: IpcResponse = {
-                id: parsed.id ?? "",
+                id: req.id ?? "",
                 ok: false,
                 error: (err as Error).message,
               }
@@ -87,6 +115,10 @@ export function startIpcServer(session: string, handler: IpcHandler): IpcServerH
       // Client disconnected mid-request; ignore cleanly.
     })
   })
+
+  // Without a listener, a listen failure (EADDRINUSE, EACCES, ...) is an uncaught
+  // 'error' event that kills the TUI mid-render and leaves the terminal raw.
+  server.on("error", (err) => onError?.(err))
 
   server.listen(path, () => {
     try {

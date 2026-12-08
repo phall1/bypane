@@ -24,7 +24,7 @@ import {
   parseHarnessHookPayload,
   removeHookTarget,
 } from "../src/hooks.ts"
-import { sendIpc, startIpcServer } from "../src/ipc.ts"
+import { sendIpc, socketPathFor, startIpcServer } from "../src/ipc.ts"
 import { handleMcpToolCall } from "../src/mcp.ts"
 import { discoverMcpTargets, removeMcpTarget } from "../src/mcp-register.ts"
 import {
@@ -1754,5 +1754,48 @@ test("Hook auto-open triggers once on first substantive event, stays closed afte
     } catch {
       // Ignore.
     }
+  }
+})
+
+test("IPC socket paths stay under the sun_path limit and the server survives malformed requests", async () => {
+  const longSession = `bypane-test-long-${process.pid}-${"x".repeat(80)}`
+  const otherLong = `${longSession}-other`
+  const longPath = socketPathFor(longSession)
+  assert.ok(Buffer.byteLength(longPath) <= 103, `socket path too long: ${longPath}`)
+  assert.notEqual(longPath, socketPathFor(otherLong), "long keys sharing a prefix must not collide")
+  assert.equal(longPath, socketPathFor(longSession), "socket path must be deterministic")
+  assert.ok(socketPathFor("short").endsWith("/short.sock"), "short keys keep their readable name")
+
+  const store = new WorkspaceStore(longSession)
+  const errors: Error[] = []
+  const server = startIpcServer(longSession, createIpcHandler(store, () => null, () => {}), (e) => errors.push(e))
+  try {
+    const { createConnection } = await import("node:net")
+    const rawReply = (line: string) =>
+      new Promise<string>((resolve, reject) => {
+        const sock = createConnection(longPath)
+        let buf = ""
+        sock.on("data", (d) => {
+          buf += d.toString()
+          if (buf.includes("\n")) {
+            sock.end()
+            resolve(buf.trim())
+          }
+        })
+        sock.on("error", reject)
+        sock.write(`${line}\n`)
+      })
+    // Wait for listen to complete.
+    for (let i = 0; i < 50 && !existsSync(longPath); i++) await new Promise((r) => setTimeout(r, 10))
+
+    for (const bad of ["null", "42", '"op"', "[1]", "{not json"]) {
+      const res = JSON.parse(await rawReply(bad)) as { ok: boolean; error?: string }
+      assert.equal(res.ok, false, `malformed request ${bad} must be rejected`)
+    }
+    const ping = await sendIpc(longSession, { id: "p1", op: "ping" }, { autoDock: false })
+    assert.equal(ping.ok, true, "server must still answer after malformed requests")
+    assert.deepEqual(errors, [])
+  } finally {
+    server.close()
   }
 })
